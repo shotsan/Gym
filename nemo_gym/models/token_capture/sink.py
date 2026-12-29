@@ -26,16 +26,29 @@ Untagged traffic has no capture context.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from nemo_gym.models.token_capture.fingerprint import _tools_of, assistant_fingerprint, trailing_assistant_turn
-from nemo_gym.models.token_capture.lineage import MODEL_SERVER_CHANGED_REASON, stamp_continuation
+from nemo_gym.models.token_capture.fingerprint import (
+    FINGERPRINT_VERSION,
+    _tools_of,
+    assistant_fingerprint,
+    item_text,
+    trailing_assistant_turn,
+)
+from nemo_gym.models.token_capture.lineage import (
+    MODEL_SERVER_CHANGED_REASON,
+    TOOL_CALL_REWRITE_REASON,
+    rebase_lookup_keys,
+    stamp_continuation,
+)
 from nemo_gym.models.token_capture.lineage_scope import lineage_scope_key, row_lineage_scope, same_agent_other_server
 from nemo_gym.models.token_capture.protocols import (
     CaptureAdmissionError,
@@ -87,6 +100,7 @@ if TYPE_CHECKING:
         CaptureLedgerCommit,
         ReplayContext,
         ReplaySummary,
+        RolloutManifest,
         RootReason,
     )
 
@@ -174,6 +188,21 @@ class CaptureContext:
     # The serving model server, from its own configuration, never from the request.
     model_ref: ModelRef | None = None
 
+    # ``token_id_capture.rebase_on_output_match``: let the resolver admit a
+    # harness context rewrite (OpenCode compaction) as a REBASED text root.
+    rebase_on_output_match: bool = False
+    # ``token_id_capture.unresolved_as_root``: admit any unresolved
+    # continuation as a plain text root instead of poisoning the call.
+    unresolved_as_root: bool = False
+    # ``token_id_capture.max_context_rewrites_per_rollout``: bound on the
+    # committed REBASED roots of one rollout; ``None`` means unlimited.
+    max_context_rewrites_per_rollout: int | None = None
+    # Set by ``resolve_parent`` when a REBASED request was refused by that
+    # bound. The call is neither admitted nor poisoned; the model server
+    # answers it with an empty ``finish_reason="length"`` completion instead
+    # of forwarding it to the engine.
+    compaction_cap_exceeded: bool = False
+
     @property
     def identity(self) -> CallIdentity:
         """The agent instance and model server every record of this call carries."""
@@ -198,7 +227,7 @@ _CAPTURE_CONTEXT: ContextVar[CaptureContext | None] = ContextVar("nemo_gym_captu
 
 # Worker-level health counters are logged periodically.
 _STATS_LOCK = threading.Lock()
-_RESOLUTION_COUNTS = {"root": 0, "resolved": 0, "unresolved": 0}
+_RESOLUTION_COUNTS = {"root": 0, "resolved": 0, "unresolved": 0, "rebased": 0}
 _CAPTURE_FAILURES = [0]
 _RESOLVER_UNAVAILABLE_NOTED = [False]
 _REFUSE_CALL_MISSING_NOTED = [False]
@@ -269,9 +298,19 @@ async def resolve_parent(request_messages: list | None) -> None:
     * A unique parent creates a ``token_in`` admission.
     * A request with no prior assistant output creates a ``text`` root.
     * An unresolved request may create a ``text`` root only when the rollout has no ledger rows.
-    * Every other result records a failure and leaves the call unadmitted.
+    * A ``REBASED`` request (``rebase_on_output_match``: a harness context rewrite such as
+      OpenCode compaction -- the request repeats a committed call's model-authored turns with
+      rewritten tool outputs, or the most recent committed output it carries belongs to one
+      committed call that ran on a longer context) creates a ``text`` root that names that
+      call as ``boundary_parent_call_id``; no failure row is written. With
+      ``max_context_rewrites_per_rollout`` set, a rebase beyond the bound (counted as distinct
+      boundaries) is refused without a failure row and the context is flagged
+      ``compaction_cap_exceeded`` for the model server.
+    * With ``unresolved_as_root`` an unresolved request creates a plain ``text`` root.
+    * Every other result records a failure and leaves the call unadmitted. The warning names the
+      unresolved reason and the request's shape (``describe_unlinked_request``).
 
-    An unresolved continuation cannot become a new root.
+    By default an unresolved continuation cannot become a new root.
     Doing so would train the earlier generated tokens as prompt tokens.
     """
     context = _CAPTURE_CONTEXT.get()
@@ -284,7 +323,7 @@ async def resolve_parent(request_messages: list | None) -> None:
         await _admit_candidate(context, request_messages)
         return
     try:
-        if not assistant_fingerprint(request_messages):
+        if not assistant_fingerprint(request_messages) and not context.rebase_on_output_match:
             context.parent_resolution = LineageResolution(ParentResolutionStatus.ROOT)
         elif context.lineage_store is None:
             context.parent_resolution = LineageResolution(
@@ -301,6 +340,12 @@ async def resolve_parent(request_messages: list | None) -> None:
                     "No lineage resolver is available: every continuation resolves UNRESOLVED "
                     "and multi-call rollouts will be masked (allow_unresolved_continuations is set)."
                 )
+        elif context.rebase_on_output_match:
+            # Keyword passed only on opt-in so third-party resolvers with the
+            # bare protocol signature keep working under default settings.
+            context.parent_resolution = await context.lineage_store.resolve(
+                context.capture_key, request_messages, identity=context.identity, rebase_on_output_match=True
+            )
         else:
             context.parent_resolution = await context.lineage_store.resolve(
                 context.capture_key, request_messages, identity=context.identity
@@ -366,7 +411,8 @@ async def resolve_parent(request_messages: list | None) -> None:
                 identity=context.identity,
             )
         return
-    is_root = context.parent_resolution is not None and context.parent_resolution.status == ParentResolutionStatus.ROOT
+    status = context.parent_resolution.status if context.parent_resolution is not None else None
+    is_root = status == ParentResolutionStatus.ROOT
     try:
         # Only the call's own lineage scope counts: another agent instance's calls never make this one a continuation.
         has_rows = await ledger.has_rows(context.capture_key, identity=context.identity)
@@ -379,7 +425,10 @@ async def resolve_parent(request_messages: list | None) -> None:
             context.capture_key,
         )
         return
-    if is_root or not has_rows:
+    invalid_summary = (
+        context.parent_resolution.reason.startswith("summary_") and status == ParentResolutionStatus.UNRESOLVED
+    )
+    if is_root or (not has_rows and not invalid_summary):
         reason = context.parent_resolution.reason if context.parent_resolution is not None else ""
         context.capture_admission = CaptureAdmission(
             capture_key=context.capture_key,
@@ -388,14 +437,88 @@ async def resolve_parent(request_messages: list | None) -> None:
             root_reason=MODEL_SERVER_CHANGED_REASON if reason == MODEL_SERVER_CHANGED_REASON else None,
         )
         return
+    if status == ParentResolutionStatus.REBASED:
+        boundary_parent_call_id = context.parent_resolution.boundary_parent_call_id
+        cap = context.max_context_rewrites_per_rollout
+        if cap is not None:
+            try:
+                boundaries = await committed_context_rewrite_boundaries(ledger, context.capture_key)
+            except RolloutRetiredError:
+                # Retired after ``has_rows`` above: treated like a call that arrived after the retire.
+                logger.warning(
+                    "Model call %s of rollout %s arrived after the rollout was retired; its tokens are not captured.",
+                    context.model_call_id,
+                    context.capture_key,
+                )
+                return
+            rewrites = len(boundaries)
+            # A boundary already committed (a retried first post-rewrite
+            # request) is an existing rewrite, not a new one: never refused.
+            if boundary_parent_call_id not in boundaries and rewrites >= cap:
+                context.compaction_cap_exceeded = True
+                logger.warning(
+                    "Context-rewrite cap hit for rollout %s: %d rebased root(s) already committed "
+                    "(max_context_rewrites_per_rollout=%d); model call %s (boundary parent %s) is not "
+                    "admitted and will be answered with an empty completion.",
+                    context.capture_key,
+                    rewrites,
+                    cap,
+                    context.model_call_id,
+                    boundary_parent_call_id,
+                )
+                return
+        context.capture_admission = CaptureAdmission(
+            capture_key=context.capture_key,
+            model_call_id=context.model_call_id,
+            mode="text",
+            boundary_parent_call_id=boundary_parent_call_id,
+            retained_tail_call_id=context.parent_resolution.retained_tail_call_id,
+            root_reason="summary_rebase" if context.parent_resolution.reason == "summary_rebase" else None,
+        )
+        if context.parent_resolution.reason == TOOL_CALL_REWRITE_REASON:
+            # Rare and worth seeing: the model emitted a tool call the harness had to repair.
+            logger.warning(
+                "Tool-call rewrite for rollout %s: model call %s continues call %s, whose tool call the harness "
+                "rewrote after the model made it (e.g. OpenCode's invalid tool); it starts a new root there.",
+                context.capture_key,
+                context.model_call_id,
+                boundary_parent_call_id,
+            )
+        logger.info(
+            "Context rewrite admitted for rollout %s: model call %s starts a new root at boundary parent %s.",
+            context.capture_key,
+            context.model_call_id,
+            boundary_parent_call_id,
+        )
+        return
+    if context.unresolved_as_root and not invalid_summary:
+        logger.info(
+            "Unresolved parent for model call %s of rollout %s (%s); admitting a plain text root "
+            "(unresolved_as_root).",
+            context.model_call_id,
+            context.capture_key,
+            context.parent_resolution.reason if context.parent_resolution is not None else "",
+        )
+        context.capture_admission = CaptureAdmission(
+            capture_key=context.capture_key,
+            model_call_id=context.model_call_id,
+            mode="text",
+        )
+        return
+    try:
+        manifest = await _rollout_manifest(ledger, context.capture_key)
+    except Exception:
+        # The description is best effort; recording the failure below is not.
+        manifest = None
     logger.warning(
         "Unresolved parent for model call %s of rollout %s (reason=%s, %d request items); poisoning the call. "
-        "Tool names in the last model turn: %s.",
+        "Tool names in the last model turn: %s. Request: %s",
         context.model_call_id,
         context.capture_key,
-        context.parent_resolution.reason if context.parent_resolution is not None else None,
+        (context.parent_resolution.reason if context.parent_resolution is not None else "") or "unknown",
         len(context.request_items),
         _trailing_tool_names(context.request_items),
+        describe_unlinked_request(request_messages, manifest),
     )
     await ledger.record_failure(
         context.capture_key,
@@ -403,6 +526,96 @@ async def resolve_parent(request_messages: list | None) -> None:
         UNRESOLVED_PARENT_REASON,
         identity=context.identity,
     )
+
+
+# How many trailing request items ``describe_unlinked_request`` lists.
+_DESCRIBED_TAIL_ITEMS = 6
+
+
+async def _rollout_manifest(ledger: CaptureLedger, capture_key: str) -> RolloutManifest:
+    # Deferred: staging.records pulls in the digest module.
+    from nemo_gym.models.token_capture.staging.records import RolloutManifest
+
+    return RolloutManifest.model_validate(await ledger.manifest(capture_key))
+
+
+def describe_unlinked_request(request_items: list[dict], manifest: RolloutManifest | None) -> str:
+    """Describe a request that continues no recorded call, for the log line that admits or poisons it.
+
+    The request side names its item kinds, its model-authored items, empty assistant turns and
+    its last few items (with a short quote of user and assistant text). The ledger side, when ``manifest`` is
+    given, names the committed calls and failures so far, the calls whose request and output have exactly the
+    request's model-authored turns, the newest committed output it carries, and its model-authored items that no
+    committed call produced. Never raises.
+    """
+    try:
+        return json.dumps(_unlinked_request_summary(request_items, manifest), separators=(",", ":"))
+    except Exception as error:  # noqa: BLE001 - a diagnostic must never fail the call it describes.
+        return f"<undescribed: {type(error).__name__}: {error}>"
+
+
+def _unlinked_request_summary(request_items: list[dict], manifest: RolloutManifest | None) -> dict[str, Any]:
+    items = list(request_items or [])
+    keys = rebase_lookup_keys(items)
+    summary: dict[str, Any] = {
+        "items": len(items),
+        "kinds": dict(Counter(_item_kind(item) for item in items)),
+        "model_authored": len(keys),
+        "last_model_authored_at": keys[-1][0] if keys else None,
+        "empty_assistant_at": [position for position, item in enumerate(items) if _is_empty_assistant(item)],
+        "tail": [
+            _item_brief(position, items[position])
+            for position in range(max(0, len(items) - _DESCRIBED_TAIL_ITEMS), len(items))
+        ],
+        "ledger": None,
+    }
+    if manifest is None:
+        return summary
+    records = [record for record in manifest.records if record.fingerprint_version == FINGERPRINT_VERSION]
+    produced = {record.output_fingerprint for record in records if record.output_fingerprint}
+    # The newest position of each model-authored output in the request.
+    position_of = {fingerprint: position for position, fingerprint in keys}
+    newest = next((record for record in reversed(records) if record.output_fingerprint in position_of), None)
+    turns = assistant_fingerprint(items)
+    same_turns = [record.model_call_id for record in records if turns and record.continuation_fingerprint == turns]
+    uncommitted = [position for position, fingerprint in keys if fingerprint not in produced]
+    summary["ledger"] = {
+        "committed": len(manifest.records),
+        "failures": len(manifest.failures),
+        "newest_committed": manifest.records[-1].model_call_id if manifest.records else None,
+        "same_turns": same_turns[-3:],
+        "newest_carried_output": (
+            {"call": newest.model_call_id, "at": position_of[newest.output_fingerprint]} if newest else None
+        ),
+        "uncommitted_model_authored_at": uncommitted[-5:],
+    }
+    return summary
+
+
+def _item_kind(item: Any) -> str:
+    if not isinstance(item, dict):
+        return type(item).__name__
+    return str(item.get("role") or item.get("type") or "unknown")
+
+
+def _is_empty_assistant(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and item.get("role") == "assistant"
+        and not item_text(item).strip()
+        and not item.get("tool_calls")
+    )
+
+
+def _item_brief(position: int, item: Any) -> dict[str, Any]:
+    brief: dict[str, Any] = {"at": position, "kind": _item_kind(item)}
+    if not isinstance(item, dict):
+        return brief
+    text = item_text(item)
+    brief["chars"] = len(text)
+    if item.get("tool_calls"):
+        brief["tool_calls"] = len(item["tool_calls"])
+    return brief
 
 
 def _source_history_matches(
@@ -535,6 +748,32 @@ async def _admit_candidate(context: CaptureContext, request_items: list[dict]) -
         ),
         root_reason=root_reason if predecessor is None else None,
     )
+
+
+async def count_context_rewrites(ledger: CaptureLedger, capture_key: str) -> int:
+    """Return how many distinct context rewrites the rollout has committed.
+
+    A rewrite is identified by its boundary: the number of DISTINCT
+    ``boundary_parent_call_id`` values among committed rows. A harness that
+    retries the first post-rewrite request (or whose summary request and
+    post-compaction request both rebase, which share no boundary) commits
+    several rows under one boundary without compacting again, and such a
+    retry must not consume a cap unit. Reads the token-free manifest, so it
+    counts only committed rows; a rebased root that is admitted but still in
+    flight is not yet counted. Harness sessions issue their calls
+    sequentially, so the bound is exact per session.
+    """
+    return len(await committed_context_rewrite_boundaries(ledger, capture_key))
+
+
+async def committed_context_rewrite_boundaries(ledger: CaptureLedger, capture_key: str) -> set[str]:
+    """Return the distinct ``boundary_parent_call_id`` values of the rollout's committed rows."""
+    manifest = await ledger.manifest(capture_key)
+    return {
+        str(row["boundary_parent_call_id"])
+        for row in (manifest.get("records") or [])
+        if row.get("boundary_parent_call_id")
+    }
 
 
 async def register_call_intent() -> None:

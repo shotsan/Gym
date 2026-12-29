@@ -1243,6 +1243,33 @@ class VLLMModel(SimpleResponsesAPIModel):
         except (ValueError, NotImplementedError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
+    def _context_rewrite_cap_response(self, request: Request) -> Optional[NeMoGymChatCompletion]:
+        """Answer a capped context rewrite without forwarding it to the engine.
+
+        ``resolve_parent`` flags the capture context when a REBASED request (a summary or
+        post-compaction root) would exceed ``token_id_capture.max_context_rewrites_per_rollout``.
+        The call is neither admitted nor poisoned; returning the same empty
+        ``finish_reason="length"`` completion as the context-length overflow path lets the harness
+        end its turn cleanly, so the rollout is scored on the work done so far instead of being
+        masked. The execution outcome records a local response
+        (``local_response_reason="compaction_cap_exceeded"``) that never reached the engine.
+        Returns ``None`` when the request is not capped.
+        """
+        context = current_capture_context()
+        if context is None or not context.compaction_cap_exceeded:
+            return None
+        LOG.warning(
+            "Context-rewrite cap hit for rollout %s call %s: returning an empty finish_reason=length "
+            "completion without forwarding to the engine.",
+            context.capture_key,
+            context.model_call_id,
+        )
+        execution = start_model_execution(request, upstream_attempted=False)
+        execution.update(response_source="local", local_response_reason="compaction_cap_exceeded")
+        res = self._create_empty_chat_completion()
+        res.choices[0].finish_reason = "length"
+        return res
+
     def _should_propagate_upstream_http_error(self, error: ClientResponseError) -> bool:
         # The shared handler answers every other engine error with the provider's raw body. A
         # marked length refusal is let through to the middleware below, which answers with
@@ -2258,6 +2285,11 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         body_dict = await self._prepare_chat_request(request, body)
 
+        # A capped context rewrite is answered before it names a backend.
+        capped = self._context_rewrite_cap_response(request)
+        if capped is not None:
+            return capped
+
         summary_request = self._is_compaction_summary(request)
         if summary_request:
             _bound_output_budget(body_dict, self.config.compaction_summary_max_tokens)
@@ -2753,6 +2785,10 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         completion_body = self._build_completion_body_from_chat_body(body_dict, prompt)
         self._validate_single_choice_token_request(completion_body)
+
+        capped = self._context_rewrite_cap_response(request)
+        if capped is not None:
+            return capped
 
         note_generation_request(body_dict)
         client = self._resolve_client(request)

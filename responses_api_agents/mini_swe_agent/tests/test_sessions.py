@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -35,7 +36,11 @@ from responses_api_agents.mini_swe_agent import app as app_module
 from responses_api_agents.mini_swe_agent import mcp_cli
 from responses_api_agents.mini_swe_agent.app import MiniSWEAgent, MiniSWEAgentConfig
 from responses_api_agents.mini_swe_agent.sandbox import HarnessProcessInfo, MiniSWEArtifacts, MiniSWESession
-from responses_api_agents.mini_swe_agent.tests.test_trajectory import model_response, native_trajectory
+from responses_api_agents.mini_swe_agent.tests.test_trajectory import (
+    compaction_message,
+    model_response,
+    native_trajectory,
+)
 
 
 SANDBOX_ACCESS = {
@@ -563,6 +568,13 @@ def test_requests_the_harness_cannot_honor_are_rejected(agent, overrides, messag
     assert error.value.status_code == 422
 
 
+def test_a_context_window_turns_compaction_on_at_the_configured_threshold(agent) -> None:
+    agent.config.context_window = 1048576
+    payload = agent._activation_payload(state_for(agent, seed()), body(), timeout=60)
+    assert payload["config"]["agent"]["context"] == {"context_class": "compact", "threshold": 0.9}
+    assert payload["config"]["model"]["context_window"] == 1048576
+
+
 @pytest.mark.parametrize("token_cap", [None, 1, 8, 32])
 def test_the_payload_routes_every_model_call_through_the_rollout_and_forwards_sampling(agent, token_cap) -> None:
     request = seed(sandbox_access=SANDBOX_ACCESS | {"env": {"CIRCLE_NODE_TOTAL": "3"}})
@@ -587,7 +599,12 @@ def test_the_payload_routes_every_model_call_through_the_rollout_and_forwards_sa
     assert payload["task"] == "You are helpful.\n\nWhat's the weather?"
     assert payload["skills_dir"] == "/skills"
     assert payload["mcp"] == {"servers": ["task_tools"], "required": ["task_tools"]}
-    assert payload["config"]["agent"] == {"step_limit": 500, "cost_limit": 0}
+    assert payload["config"]["agent"] == {
+        "step_limit": 500,
+        "cost_limit": 0,
+        "context": {"context_class": "full"},
+    }
+    assert "context_window" not in payload["config"]["model"]
     # The command timeout never outlasts the run.
     assert payload["config"]["environment"] == {"cwd": "/app", "timeout": 30, "env": {"CIRCLE_NODE_TOTAL": "3"}}
     model = payload["config"]["model"]
@@ -645,6 +662,44 @@ async def test_a_submitted_run_is_completed_with_usage_and_observations(agent) -
     assert (sandbox_record.outcome, sandbox_record.exit_code, sandbox_record.error_type) == ("completed", 0, None)
 
 
+async def test_a_compacted_run_returns_the_id_of_its_last_model_call(agent) -> None:
+    """Token capture finds the end of the run by this id, with or without a compaction."""
+    agent.config.context_window = 1048576
+    trajectory = native_trajectory()
+    trajectory["messages"] = [m for m in trajectory["messages"] if "response" not in m.get("extra", {})]
+    calls = [m for m in trajectory["messages"] if m.get("object") == "response"]
+    state = state_for(agent)
+    finish_run(state, trajectory=trajectory)
+    plain = await agent._activate(state, body())
+    ids = [call.response_id for call in state.observations.records[0].model_calls]
+    assert plain.id == ids[-1] and plain.metadata["mini_swe_compactions"] == "0"
+
+    trajectory["messages"].insert(4, compaction_message(json.loads(json.dumps(calls[0])), replaced=(2, 4)))
+    trajectory["info"]["context"] = {"n_compactions": 1}
+    state = state_for(agent)
+    finish_run(state, trajectory=trajectory)
+    compacted = await agent._activate(state, body())
+    assert compacted.id == ids[-1]
+    assert (compacted.status, compacted.metadata["mini_swe_compactions"]) == ("completed", "1")
+
+
+@pytest.mark.parametrize("ends_rejected", [False, True])
+async def test_a_run_with_a_rejected_reply_returns_the_id_of_its_last_model_call(agent, ends_rejected) -> None:
+    """A rejected reply and the call after it are siblings in token capture; the returned id says which came last."""
+    trajectory = native_trajectory()
+    if ends_rejected:
+        at = next(i for i, m in enumerate(trajectory["messages"]) if "response" in m.get("extra", {}))
+        del trajectory["messages"][at + 1 :]
+        trajectory["info"]["exit_status"] = "LimitsExceeded"
+    state = state_for(agent)
+    finish_run(state, trajectory=trajectory)
+
+    response = await agent._activate(state, body())
+
+    assert response.id == ("resp_rejected" if ends_rejected else "resp_2")
+    assert response.id == state.observations.records[0].model_calls[-1].response_id
+
+
 @pytest.mark.parametrize(
     ("exit_status", "failure_kind"),
     [
@@ -680,6 +735,8 @@ async def test_a_deadline_stop_is_incomplete_with_partial_work(agent) -> None:
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_timeout"}
     assert [item.type for item in response.output][-1] == "function_call"
     invocation = state.observations.records[0]
+    # A call the server finished after the last save is not part of the run, so the id names the last saved one.
+    assert response.id == invocation.model_calls[-1].response_id
     assert invocation.stop_reason == "wall_time"
     assert "native_trajectory_partial" in [gap.code for gap in state.observations.gaps]
     assert state.observations.records[-1].outcome == "timeout"
@@ -1395,3 +1452,32 @@ async def test_a_sidecar_that_never_gets_ready_is_stopped_once_by_the_failed_see
     sandbox.box.disconnect.assert_awaited_once()
     # Delivered or lost, the stop leaves nothing to report beyond the seed's own error.
     assert closed.cleanup_confirmed is None and closed.agent_observations is None
+
+
+@pytest.mark.parametrize(
+    "window, rebase, refused", [(1048576, False, True), (1048576, True, False), (None, False, False)]
+)
+async def test_compaction_with_token_capture_needs_linked_segments(agent, sandbox, window, rebase, refused) -> None:
+    agent.config.context_window = window
+    agent.server_client.global_config_dict = {
+        "token_id_capture": {"enabled": True, "all_agents": True, "rebase_on_output_match": rebase}
+    }
+    if refused:
+        with pytest.raises(AgentSeedRejectedError, match="rebase_on_output_match"):
+            await agent._seed_agent_session_state(seed())
+        sandbox.connect.assert_not_awaited()
+    else:
+        await agent._seed_agent_session_state(seed())
+
+
+@pytest.mark.parametrize(
+    "field, value", [("context_window", 0), ("context_window", -1), ("compaction_threshold", 1.1)]
+)
+def test_compaction_settings_are_validated(field, value) -> None:
+    with pytest.raises(ValidationError, match=field):
+        config(**{field: value})
+
+
+@pytest.mark.parametrize("name", ["context_window", "compaction_context_window"])
+def test_context_window_accepts_its_former_name(name) -> None:
+    assert config(**{name: 262144}).context_window == 262144

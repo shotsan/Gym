@@ -3,6 +3,8 @@
 import base64
 import json
 
+import pytest
+
 from nemo_gym.config import ModelServerRef
 from nemo_gym.trajectory import AgentInvocation
 from responses_api_agents.mini_swe_agent.trajectory import observation_records, original_response_id, project
@@ -12,7 +14,7 @@ MODEL = ModelServerRef(type="responses_api_models", name="policy_model")
 
 
 def model_response(response_id: str, *, call_id: str | None = None, command: str = "ls", usage: bool = True) -> dict:
-    """A Responses API object as mini-SWE 2.4.6's litellm_response model saves it."""
+    """A Responses API object as mini-SWE 3.1.0's litellm_response model saves it."""
     output = [
         {
             "type": "message",
@@ -72,7 +74,7 @@ def native_trajectory() -> dict:
     """Two steps and a submission, with one response rejected for its format in between."""
     rejected = model_response("resp_rejected")
     return {
-        "info": {"exit_status": "Submitted", "mini_version": "2.4.6"},
+        "info": {"exit_status": "Submitted", "mini_version": "3.1.0"},
         "messages": [
             {"role": "system", "content": "You are a helpful assistant."},
             {"role": "user", "content": "Please solve this issue: fix it"},
@@ -284,3 +286,131 @@ def test_no_trajectory_projects_to_nothing() -> None:
     projection = project(None, [])
 
     assert projection.responses == [] and projection.output() == [] and projection.usage is None
+
+
+def compaction_message(summary: dict, *, replaced: tuple[int, int]) -> dict:
+    """The user message mini-SWE 3.1.0 saves when a model-written summary replaces the conversation."""
+    text = "".join(part["text"] for item in summary["output"] if item["type"] == "message" for part in item["content"])
+    return {
+        "role": "user",
+        "content": f"[Context compaction] ...\n\n<summary>\n{text.strip()}\n</summary>",
+        "extra": {
+            "compaction": {
+                "replaced_messages": list(replaced),
+                "request": {"role": "user", "content": "Write a detailed summary."},
+                "response": {
+                    "role": "assistant",
+                    "content": text,
+                    "extra": {"response": summary, "cost": 0.0, "timestamp": 9},
+                },
+            }
+        },
+    }
+
+
+def compacted_trajectory(*, summary_call: str | None = None) -> dict:
+    """One step, a summary that replaces it, one more step, and a submission."""
+    summary = model_response("resp_summary", call_id=summary_call)
+    return {
+        "info": {
+            "exit_status": "Submitted",
+            "mini_version": "3.1.0",
+            "model_stats": {"api_calls": 4},
+            "context": {"n_compactions": 1},
+        },
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Please solve this issue: fix it"},
+            step(model_response("resp_1", call_id="call_1"), "call_1"),
+            observation("call_1", "first output"),
+            compaction_message(summary, replaced=(2, 4)),
+            step(model_response("resp_2", call_id="call_2"), "call_2"),
+            observation("call_2", "second output"),
+            step(model_response("resp_3", call_id="call_3"), "call_3"),
+            observation("call_3", "third output"),
+        ],
+    }
+
+
+def labels(items) -> list:
+    items = [item if isinstance(item, dict) else item.model_dump() for item in items]
+    return [item.get("id") or item.get("call_id") or item.get("role") for item in items]
+
+
+def test_a_compaction_projects_its_summary_call_and_what_each_later_call_really_received() -> None:
+    projection = project(compacted_trajectory(), [])
+
+    assert [response.id for response in projection.responses] == ["resp_1", "resp_summary", "resp_2", "resp_3"]
+    assert (projection.summaries, projection.rejected) == ({2}, set())
+    first = ["system", "user", "msg_resp_1", "fc_call_1", "call_1", "user"]
+    # The summary call extends the conversation with mini-SWE's request.
+    assert labels(projection.history[1]["input"]) == first
+    assert projection.history[1]["input"][-1]["content"] == "Write a detailed summary."
+    assert projection.history[1]["timestamp"] == 9
+    # Later calls start again from the system prompt, the task and the summary message.
+    assert labels(projection.history[2]["input"]) == ["system", "user", "user"]
+    assert projection.history[2]["input"][-1]["content"].startswith("[Context compaction]")
+    assert labels(projection.history[3]["input"]) == ["system", "user", "user", "msg_resp_2", "fc_call_2", "call_2"]
+    # The summary was billed and counted by mini-SWE, so the run's usage is complete.
+    assert projection.usage.total_tokens == 60
+    # The response keeps both segments and the summary, in order.
+    assert labels(projection.output()) == [
+        "msg_resp_1", "fc_call_1", "call_1", "msg_resp_summary", "msg_resp_2", "fc_call_2", "call_2",
+        "msg_resp_3", "fc_call_3", "call_3",
+    ]  # fmt: skip
+
+    invocation = AgentInvocation(invocation_id="r")
+    records, gaps = observation_records(
+        projection, invocation=invocation, model_server=MODEL, sandbox_id=None, stopped=None
+    )
+    assert gaps == []
+    assert [ref.response_id for ref in invocation.model_calls] == ["resp_1", "resp_summary", "resp_2", "resp_3"]
+    assert [record.tool_call_id for record in records] == ["call_1", "call_2", "call_3"]
+    # The conversation still holds everything the compaction stopped replaying.
+    assert labels(invocation.conversation) == [
+        *first, "msg_resp_summary", "user", "msg_resp_2", "fc_call_2", "call_2", "msg_resp_3", "fc_call_3", "call_3",
+    ]  # fmt: skip
+
+
+def test_a_call_in_a_summary_never_reaches_the_response_output() -> None:
+    projection = project(compacted_trajectory(summary_call="call_unasked"), [])
+    assert "call_unasked" not in [getattr(item, "call_id", None) for item in projection.output()]
+    assert [tool.tool_call_id for tool in projection.tools] == ["call_1", "call_2", "call_3"]
+
+
+def test_a_summary_attempt_mini_swe_dropped_leaves_the_usage_unknown() -> None:
+    # An empty summary is counted by mini-SWE but saved nowhere, and the conversation goes on uncompacted.
+    trajectory = compacted_trajectory()
+    del trajectory["messages"][4]
+    trajectory["info"]["context"]["n_compactions"] = 0
+    projection = project(trajectory, [])
+    assert not projection.invalid_response
+    assert len(projection.responses) == 3 and projection.usage is None
+
+
+def test_missing_compaction_metadata_cannot_silently_replay_the_entire_history() -> None:
+    trajectory = compacted_trajectory()
+    del trajectory["messages"][4]["extra"]["compaction"]
+    assert project(trajectory, []).invalid_response
+
+
+@pytest.mark.parametrize(
+    "damage", ["missing_response", "wrong_boundary", "changed_text", "wrong_carrier", "not_a_dict"]
+)
+def test_an_invalid_compaction_stops_projection_before_the_continuation(damage) -> None:
+    trajectory = compacted_trajectory()
+    carrier = trajectory["messages"][4]
+    compact = carrier["extra"]["compaction"]
+    if damage == "missing_response":
+        del compact["response"]["extra"]["response"]
+    elif damage == "wrong_boundary":
+        compact["replaced_messages"] = [2, 3]
+    elif damage == "changed_text":
+        compact["response"]["content"] = "edited a different file"
+    elif damage == "wrong_carrier":
+        carrier["content"] = "<summary>\nstale\n</summary>"
+    else:
+        carrier["extra"]["compaction"] = "damaged"
+    projection = project(trajectory, [])
+    assert projection.invalid_response
+    assert [response.id for response in projection.responses] == ["resp_1"]

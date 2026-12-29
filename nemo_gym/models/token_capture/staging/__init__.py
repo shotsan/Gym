@@ -58,13 +58,26 @@ if TYPE_CHECKING:
         install_capture,
     )
     from nemo_gym.models.token_capture.staging.rebuild import (
+        CHAIN_KIND_COMPACTION_SEGMENT,
+        CHAIN_KIND_COMPACTION_SUMMARY,
+        CHAIN_KIND_COMPACTION_TAIL,
+        CHAIN_KIND_SUBAGENT,
+        CHAIN_KIND_TERMINAL,
+        CHAIN_KINDS,
+        SKIP_ABANDONED_ROOT,
+        SKIP_AMBIGUOUS_LEAF,
+        SKIP_EMPTY_TRAINING_ROW,
+        SKIP_LEAF_ON_TERMINAL_CHAIN,
         ExtrasCommitment,
+        LinearizedRollout,
         LinearizedRow,
         RebuildError,
         ReceiptVerificationError,
+        SkippedChain,
         WeightVersionSpan,
         linearize,
         verify_and_linearize,
+        verify_and_linearize_all,
     )
     from nemo_gym.models.token_capture.staging.records import (
         INVALID_COMMIT_COORDS_REASON,
@@ -93,7 +106,15 @@ if TYPE_CHECKING:
         encode_routed_experts,
         routed_experts_token_count,
     )
-    from nemo_gym.models.token_capture.staging.terminal import TerminalSelection, select_terminal_call
+    from nemo_gym.models.token_capture.staging.terminal import (
+        TerminalSelection,
+        children_by_parent,
+        descend_to_leaf,
+        prefer_rebased,
+        roots_by_boundary,
+        select_terminal_call,
+        survivors,
+    )
 
 
 # What code outside the library, such as servers, imports from this package.
@@ -101,6 +122,12 @@ if TYPE_CHECKING:
 # Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
     "ActiveCall": "capture",
+    "CHAIN_KINDS": "rebuild",
+    "CHAIN_KIND_COMPACTION_SEGMENT": "rebuild",
+    "CHAIN_KIND_COMPACTION_SUMMARY": "rebuild",
+    "CHAIN_KIND_COMPACTION_TAIL": "rebuild",
+    "CHAIN_KIND_SUBAGENT": "rebuild",
+    "CHAIN_KIND_TERMINAL": "rebuild",
     "CallRecord": "records",
     "CaptureAdapter": "protocols",
     "CaptureAdmission": "records",
@@ -115,6 +142,7 @@ _PUBLIC_API = {
     "ExtrasCommitment": "rebuild",
     "GenerationCutContinuation": "records",
     "INVALID_COMMIT_COORDS_REASON": "records",
+    "LinearizedRollout": "rebuild",
     "LinearizedRow": "rebuild",
     "MISSING_ROUTE_SENTINEL": "routes",
     "RebuildError": "rebuild",
@@ -124,8 +152,13 @@ _PUBLIC_API = {
     "RolloutTokenCapture": "capture",
     "RouteSpanMode": "routes",
     "RoutedExpertsFragment": "routes",
+    "SKIP_ABANDONED_ROOT": "rebuild",
+    "SKIP_AMBIGUOUS_LEAF": "rebuild",
+    "SKIP_EMPTY_TRAINING_ROW": "rebuild",
+    "SKIP_LEAF_ON_TERMINAL_CHAIN": "rebuild",
     "STAGING_DIGEST_VERSION": "digest",
     "STAGING_SCHEMA_VERSION": "digest",
+    "SkippedChain": "rebuild",
     "StageResult": "records",
     "StagedCallBaseSnapshot": "records",
     "StagedCallRecord": "records",
@@ -139,21 +172,27 @@ _PUBLIC_API = {
     "WeightVersionSpan": "rebuild",
     "assert_golden_vectors": "conformance",
     "build_staging_delta": "digest",
+    "children_by_parent": "terminal",
     "classify_route_span": "routes",
     "compute_chain_hash": "digest",
     "compute_extras_digest": "digest",
     "compute_staging_digest": "digest",
     "decode_routed_experts": "routes",
+    "descend_to_leaf": "terminal",
     "encode_routed_experts": "routes",
     "encode_token_ids": "digest",
     "hash_token_ids": "digest",
     "install_capture": "protocols",
     "linearize": "rebuild",
     "load_golden_vectors": "conformance",
+    "prefer_rebased": "terminal",
+    "roots_by_boundary": "terminal",
     "routed_experts_token_count": "routes",
     "select_terminal_call": "terminal",
     "staging_key": "records",
+    "survivors": "terminal",
     "verify_and_linearize": "rebuild",
+    "verify_and_linearize_all": "rebuild",
 }
 __getattr__, __dir__ = lazy_exports(__name__, _PUBLIC_API)
 __all__ = sorted(_PUBLIC_API)

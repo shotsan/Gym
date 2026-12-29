@@ -437,6 +437,13 @@ class _BaseExternalCaptureHandler(ABC):
             output_fingerprint=output_fingerprint,
             continuation_fingerprint=continuation_fingerprint,
             fingerprint_version=FINGERPRINT_VERSION,
+            # A REBASED (compaction-boundary) text root names the committed
+            # call whose output its context was rebased onto. ``CallRecord``
+            # allows it only on a parentless row, so coordinates that gave a
+            # rebased admission a parent fail closed like any other invalid
+            # acknowledgement (``finalize_response`` poisons the call).
+            boundary_parent_call_id=admission.boundary_parent_call_id,
+            retained_tail_call_id=admission.retained_tail_call_id,
             replay=(
                 summarize_replay(
                     replay_context(

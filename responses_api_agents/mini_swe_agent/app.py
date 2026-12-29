@@ -15,7 +15,7 @@
 """mini-SWE agent: SWE-Gym ``/run`` on the agent server, and agent sessions in the task sandbox.
 
 ``/run`` runs the SWE-Gym pipeline of the NVIDIA mini-swe-agent fork installed in this server's environment, through
-a Ray worker in Docker or Singularity, and grades the result itself. Agent sessions run mini-SWE 2.4.6 in the
+a Ray worker in Docker or Singularity, and grades the result itself. Agent sessions run mini-SWE 3.1.0 in the
 sandbox the Resources Server lends, or in one this agent starts from ``sandbox_provider``; the Environment Server
 seeds, activates, closes and verifies them. The two paths share no runtime: the session runtime is built from
 ``runtime/requirements.txt`` and installed in the sandbox at seed.
@@ -39,7 +39,7 @@ import yaml
 from fastapi import HTTPException, Request
 from minisweagent.config import builtin_config_dir, get_config_path
 from minisweagent.run.extra.swegym_runner import _main as run_swegym
-from pydantic import ConfigDict, Field, JsonValue, model_validator
+from pydantic import AliasChoices, ConfigDict, Field, JsonValue, model_validator
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
@@ -69,6 +69,7 @@ from nemo_gym.config import (
     get_first_server_config_dict,
     get_global_config_dict,
 )
+from nemo_gym.config.global_config import TOKEN_CAPTURE_BLOCK
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
@@ -121,7 +122,7 @@ FORWARDED_REQUEST_FIELDS = frozenset(
 # Read by the adapter: the input is the task, metadata may carry the task's time budget, and model must match.
 # ``tools`` is not forwarded: mini-SWE offers the model only its bash tool, and granted MCP tools are called through it.
 CONSUMED_REQUEST_FIELDS = frozenset({"input", "metadata", "model", "tools", "stream"})
-# mini-SWE 2.4.6 exit statuses that stop the loop at a limit; the run is the agent's own result and is verified.
+# mini-SWE 3.1.0 exit statuses that stop the loop at a limit; the run is the agent's own result and is verified.
 LIMIT_EXIT_STATUSES = frozenset({"LimitsExceeded", "TimeExceeded", "ContextWindowExceededError"})
 # The LiteLLM exceptions mini-SWE records as its exit status when a model call fails, with the HTTP status each means.
 MODEL_ERROR_STATUS_CODES = {
@@ -151,6 +152,14 @@ class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
     # Seconds a bash command may run, and the most model calls in one run (0: no limit); both paths.
     step_timeout: int = 600
     step_limit: int = 250
+    # Agent sessions only. The context, in tokens, mini-SWE manages for; null always sends the whole history. When set,
+    # mini-SWE asks the model for a summary once the context reaches ``compaction_threshold`` of it, and goes on from the
+    # system prompt, the task and that summary. It must not exceed the model server's own context length.
+    # ``compaction_context_window`` is its former name.
+    context_window: Optional[int] = Field(
+        default=None, gt=0, validation_alias=AliasChoices("context_window", "compaction_context_window")
+    )
+    compaction_threshold: float = Field(default=0.9, gt=0, le=1)
     # /run only: the SWE-Gym pipeline of the NVIDIA mini-swe-agent fork.
     env: Optional[Literal["docker", "singularity"]] = None
     cache_dir_template: Optional[str] = None
@@ -243,7 +252,7 @@ def _instruction(body: NeMoGymResponseCreateParamsNonStreaming) -> str:
 
 
 def _context_overflow(exit_status: str | None, error: str) -> bool:
-    """Whether a failed model call reported the model's context window as exceeded (mini-SWE 2.4.6, LiteLLM)."""
+    """Whether a failed model call reported the model's context window as exceeded (mini-SWE 3.1.0, LiteLLM)."""
     if exit_status == "ContextWindowExceededError":
         return True
     lowered = error.lower()
@@ -272,7 +281,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         return True
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read the limit that ended the run, or the exit status mini-SWE 2.4.6 records when a model call fails.
+        """Read the limit that ended the run, or the exit status mini-SWE 3.1.0 records when a model call fails.
 
         Tested on that release. ``timed_out`` says the run's deadline stopped mini-SWE after a model call returned.
         """
@@ -322,6 +331,12 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         owns_sandbox = body.sandbox_access is None
         if self.config.model_sidecar is not None and self._token_id_capture_configured():
             raise AgentSeedRejectedError("mini-SWE model_sidecar cannot export training-token capture")
+        if self.config.context_window is not None and self._token_id_capture_configured():
+            capture = self.server_client.global_config_dict[TOKEN_CAPTURE_BLOCK]
+            if not capture.get("rebase_on_output_match", False):
+                raise AgentSeedRejectedError(
+                    "mini-SWE compaction with token capture needs token_id_capture.rebase_on_output_match: true"
+                )
         if owns_sandbox:
             if self.config.model_sidecar is not None:
                 raise AgentSeedRejectedError("mini-SWE model_sidecar requires a borrowed task sandbox")
@@ -587,7 +602,15 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             "task": _instruction(body),
             "skills_dir": context.get("skills_dir"),
             "config": {
-                "agent": {"step_limit": self.config.step_limit, "cost_limit": 0},
+                "agent": {
+                    "step_limit": self.config.step_limit,
+                    "cost_limit": 0,
+                    "context": (
+                        {"context_class": "full"}
+                        if self.config.context_window is None
+                        else {"context_class": "compact", "threshold": self.config.compaction_threshold}
+                    ),
+                },
                 "environment": {
                     "cwd": state.session.workdir,
                     "timeout": max(1, int(min(timeout, self.config.step_timeout))),
@@ -598,6 +621,8 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                     "model_name": f"openai/{self._model_name()}",
                     "cost_tracking": "ignore_errors",
                     "model_kwargs": model_kwargs,
+                    # LiteLLM's registry does not know the served model, so mini-SWE cannot look its window up.
+                    **({"context_window": self.config.context_window} if self.config.context_window else {}),
                 },
             },
             "trajectory_path": f"{directory}/trajectory.json",
@@ -720,7 +745,9 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
 
         projection = project(artifacts.trajectory, artifacts.mcp_calls)
         if projection.invalid_response:
-            raise RuntimeError("mini-SWE saved a model response that is not a valid Responses API object")
+            raise RuntimeError(
+                "mini-SWE saved a model response that is not a valid Responses API object, or an inconsistent compaction record"
+            )
         runner_error = output.get("error") if isinstance(output.get("error"), dict) else {}
         native_result = {
             "exit_status": exit_status,
@@ -759,7 +786,9 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             raise RuntimeError(f"mini-SWE stopped with {exit_status}: {error[:2000]}")
 
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            # Name the last model call mini-SWE saved: token capture finds the end of the run by this id, even when a
+            # reply mini-SWE rejected, or a call the deadline cut off before it was saved, competes with that call.
+            id=(projection.responses and projection.responses[-1].id) or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=self._model_name(),
             object="response",
@@ -774,6 +803,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 "harness_execution": "sandbox",
                 "mini_swe_version": MINI_SWE_VERSION,
                 "mini_swe_termination": termination,
+                **({"mini_swe_compactions": str(len(projection.summaries))} if self.config.context_window else {}),
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
                 **({"stop_reason": "wall_time"} if timed_out else {}),
                 **(

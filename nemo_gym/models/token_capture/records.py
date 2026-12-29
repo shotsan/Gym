@@ -29,7 +29,7 @@ import hashlib
 import struct
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
@@ -94,11 +94,26 @@ CONTEXT_LENGTH_EXCEEDED_ERROR_CODE = "context_length_exceeded"
 
 
 class ParentResolutionStatus(StrEnum):
-    """Describe whether a model call has a proven captured predecessor."""
+    """Describe whether a model call has a proven captured predecessor.
+
+    ``REBASED`` is a root in token terms (no prefix is reused) whose first
+    model-authored item is the verbatim output of an earlier committed call of
+    the same rollout that ran on a longer context: the harness rewrote the
+    context around the model's own output (OpenCode compaction rebases the
+    session onto its summary). The resolution names that call as the
+    boundary parent so the rollout's segments can be ordered.
+    """
 
     ROOT = "root"
     RESOLVED = "resolved"
     UNRESOLVED = "unresolved"
+    REBASED = "rebased"
+
+
+# Statuses whose records are token roots: they must not name a token parent.
+PARENTLESS_RESOLUTION_STATUSES = frozenset(
+    {ParentResolutionStatus.ROOT, ParentResolutionStatus.UNRESOLVED, ParentResolutionStatus.REBASED}
+)
 
 
 def encode_token_ids(token_ids: list[int]) -> bytes:
@@ -194,11 +209,15 @@ class OmitsAbsentIdentity(BaseModel):
     except for ``model_ref``.
     """
 
+    # Further optional fields a subclass serializes only when set, for the same reason: a row without
+    # them serializes exactly as before they existed.
+    omitted_when_none: ClassVar[tuple[str, ...]] = ()
+
     @model_serializer(mode="wrap")
     def _omit_absent_identity(self, handler: SerializerFunctionWrapHandler) -> Any:
         data = handler(self)
         if isinstance(data, dict):
-            for name in IDENTITY_FIELDS:
+            for name in (*IDENTITY_FIELDS, *self.omitted_when_none):
                 if name in data and data[name] is None:
                     del data[name]
         return data
@@ -302,6 +321,11 @@ class TokenEntry(OmitsAbsentIdentity):
     # The context fields verify the request that produced this call.
     continuation_context_len: int = 0
     continuation_context_digest: str = ""
+    # ``conversation_digest_without_tool_results`` of the same request items.
+    # Read only by the opt-in context-rewrite pass (``rebase_on_output_match``);
+    # empty on entries written before the column existed, which merely makes
+    # that pass unavailable for them. Never a token-reuse key.
+    continuation_context_digest_relaxed: str = ""
 
     # The resolver's diagnostic reason for the parent decision above.
     # Persisted so a resolution-rate regression is debuggable from records alone.
@@ -362,7 +386,7 @@ class TokenEntry(OmitsAbsentIdentity):
             )
         if self.parent_resolution == ParentResolutionStatus.RESOLVED and not self.parent_call_id:
             raise ValueError("resolved parent metadata requires parent_call_id")
-        if self.parent_resolution in {ParentResolutionStatus.ROOT, ParentResolutionStatus.UNRESOLVED}:
+        if self.parent_resolution in PARENTLESS_RESOLUTION_STATUSES:
             if self.parent_call_id is not None:
                 raise ValueError(f"{self.parent_resolution.value} parent metadata cannot carry parent_call_id")
         if self.prompt_is_delta and (
@@ -407,7 +431,7 @@ def stamp_lineage(
     entry.parent_resolution = parent_resolution
     if parent_resolution == ParentResolutionStatus.RESOLVED and parent_call_id is None:
         raise ValueError("resolved parent metadata requires parent_call_id")
-    if parent_resolution in {ParentResolutionStatus.ROOT, ParentResolutionStatus.UNRESOLVED}:
+    if parent_resolution in PARENTLESS_RESOLUTION_STATUSES:
         if parent_call_id is not None:
             raise ValueError(f"{parent_resolution.value} parent metadata cannot carry parent_call_id")
     return entry

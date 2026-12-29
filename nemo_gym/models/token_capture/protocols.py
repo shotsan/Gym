@@ -165,17 +165,33 @@ class LineageMatch:
 
 @dataclass(frozen=True)
 class LineageResolution:
-    """Return one immutable request-time parent decision."""
+    """Return one immutable request-time parent decision.
+
+    ``match`` is the verified token parent of a ``RESOLVED`` continuation.
+    ``boundary_parent_call_id`` is the non-token link of a ``REBASED`` root:
+    the committed call whose output the request's context was rebased onto.
+    A rebased request reuses no tokens, so it never carries a ``match``.
+    """
 
     status: ParentResolutionStatus
     match: LineageMatch | None = None
     reason: str = ""
+    boundary_parent_call_id: str | None = None
+    retained_tail_call_id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.retained_tail_call_id is not None and (
+            self.status != ParentResolutionStatus.REBASED or self.reason != "summary_rebase"
+        ):
+            raise ValueError("retained tail requires a summary rebase")
         if self.status == ParentResolutionStatus.RESOLVED and self.match is None:
             raise ValueError("resolved lineage requires a match")
         if self.status != ParentResolutionStatus.RESOLVED and self.match is not None:
             raise ValueError(f"{self.status.value} lineage cannot carry a match")
+        if self.status == ParentResolutionStatus.REBASED and not self.boundary_parent_call_id:
+            raise ValueError("rebased lineage requires a boundary_parent_call_id")
+        if self.status != ParentResolutionStatus.REBASED and self.boundary_parent_call_id is not None:
+            raise ValueError(f"{self.status.value} lineage cannot carry a boundary_parent_call_id")
 
 
 @runtime_checkable
@@ -210,6 +226,16 @@ class LineageResolver(Protocol):
         The implementation must verify the recorded request context.
         A conflicting set of committed payloads for one call id must count as zero candidates.
         UNRESOLVED is always a safe answer; a wrong RESOLVED is caught later by digest verification.
+
+        Gym's stores additionally accept ``rebase_on_output_match=True`` (keyword only) and may
+        then return ``REBASED`` with a ``boundary_parent_call_id`` for a harness context rewrite
+        such as OpenCode compaction: either the request repeats one committed call's
+        model-authored turns verbatim while only its tool outputs were rewritten (the summary
+        request, boundary = that call), or the most recent committed output the request carries
+        is the verbatim output of exactly one committed call that ran on a longer context (the
+        post-compaction request, boundary = that call). The capture middleware passes the
+        keyword only when ``token_id_capture.rebase_on_output_match`` is set, so a resolver
+        without it keeps working under the default settings.
         """
         ...
 

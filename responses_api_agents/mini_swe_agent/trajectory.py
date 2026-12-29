@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Convert mini-SWE 2.4.6's native trajectory into Gym response output and agent observations.
+"""Convert mini-SWE 3.1.0's native trajectory into Gym response output and agent observations.
 
 mini-SWE saves each model response (``object: response``) with its parsed bash actions, then one
 ``function_call_output`` per action. A submission saves no output: its exit message carries the command's timing.
@@ -8,6 +8,11 @@ A response rejected for its format is kept in the next message's ``extra.respons
 mini-SWE does not replay it, and its function calls, which never ran, are left out of the response output. MCP calls
 that a bash command made through the task-local CLI come from ``mcp_calls.jsonl`` and are placed after the bash call
 that made them.
+
+When its context gets full, mini-SWE asks the model for a summary and from then on sends only the system prompt, the
+task and a user message with that summary. The summary call is a model call like any other: it is saved, with its
+request, in that user message's ``extra.compaction``, and it is projected at that point. ``history`` keeps what each
+call really received, so it shrinks at a compaction; ``transcript`` keeps everything, in order.
 """
 
 import base64
@@ -32,6 +37,8 @@ from nemo_gym.trajectory import AgentInvocation, ModelCallRef, ObservationGap, T
 
 LOG = logging.getLogger(__name__)
 _INPUT_ITEMS = TypeAdapter(list[NeMoGymResponseInputItem])
+# mini-SWE's N_PRESERVED_MESSAGES: the system prompt and the task survive every compaction.
+PRESERVED_MESSAGES = 2
 
 
 def original_response_id(response_id: str) -> str:
@@ -75,7 +82,12 @@ class Projection:
     mcp_calls: list[dict] = field(default_factory=list)
     # The 1-based positions in ``responses`` of responses mini-SWE rejected for their format; their calls never ran.
     rejected: set[int] = field(default_factory=set)
-    # A saved model response that is not a valid Responses API object; projection stops before it.
+    # The 1-based positions in ``responses`` of the summaries a compaction replaced the conversation with. mini-SWE asks
+    # for text only; a call such a response holds anyway never ran.
+    summaries: set[int] = field(default_factory=set)
+    # Every conversation item up to the last model call, including the ones a compaction stopped replaying.
+    transcript: list[dict] = field(default_factory=list)
+    # A saved model response or compaction record failed validation; projection stops before a malformed one.
     invalid_response: bool = False
     # The model calls mini-SWE started, counted before each call; ``None`` when the trajectory does not say.
     model_calls: int | None = None
@@ -95,13 +107,14 @@ class Projection:
     def output(self) -> list:
         """Response output: each model response, then for each of its bash calls the MCP calls it made and its result.
 
-        A response mini-SWE rejected for its format keeps its other items but not its function calls, which never ran.
+        A response mini-SWE rejected for its format, and a compaction summary, keep their other items but not their
+        function calls, which never ran.
         An MCP call whose bash call is not in the projection, such as one from a background process, comes last.
         """
         owners = {tool.tool_call_id for tool in self.tools}
         items = []
         for index, response in enumerate(self.responses, start=1):
-            if index in self.rejected:
+            if index in self.rejected or index in self.summaries:
                 items.extend(item for item in response.output if item.type != "function_call")
                 continue
             items.extend(response.output)
@@ -145,15 +158,50 @@ def mcp_call_id(number: int, call: dict) -> str:
     return f"{call.get('tool_call_id') or 'mcp'}-mcp-{number}"
 
 
+def _check_compaction(compaction: dict, message: dict, *, start: int, end: int) -> None:
+    """Refuse a compaction record that does not match the user message carrying its summary."""
+    if message.get("role") != "user" or compaction["replaced_messages"] != [start, end] or end <= start:
+        raise ValueError("Unexpected mini-SWE compaction boundary")
+    if compaction["request"]["role"] != "user" or not compaction["request"]["content"]:
+        raise ValueError("Missing mini-SWE compaction request")
+    summary = compaction["response"]
+    # The pinned template carries the stripped visible answer, including any markup inside it.
+    text = NeMoGymResponse.model_validate(summary["extra"]["response"]).output_text
+    carried = message["content"].partition("<summary>\n")[2]
+    if not text.strip() or summary["content"] != text or carried != f"{text.strip()}\n</summary>":
+        raise ValueError("mini-SWE continuation does not match the saved summary")
+
+
 def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
     """Project saved decisions and observations without inventing timings."""
-    model_calls = (((trajectory or {}).get("info") or {}).get("model_stats") or {}).get("api_calls")
+    info = (trajectory or {}).get("info") or {}
+    model_calls = (info.get("model_stats") or {}).get("api_calls")
     projection = Projection(
         mcp_calls=list(mcp_calls), model_calls=model_calls if isinstance(model_calls, int) else None
     )
     conversation: list[dict] = []
-    for message in (trajectory or {}).get("messages", []):
+    transcript: list[dict] = []
+    transcript_length = 0
+
+    def add(items: list[dict]) -> None:
+        conversation.extend(items)
+        transcript.extend(items)
+
+    start = PRESERVED_MESSAGES
+    for index, message in enumerate((trajectory or {}).get("messages", [])):
         extra = message.get("extra", {})
+        compaction = extra.get("compaction")
+        if compaction is not None:
+            try:
+                _check_compaction(compaction, message, start=start, end=index)
+            except Exception:
+                LOG.exception("Unable to project a malformed mini-SWE compaction")
+                projection.invalid_response = True
+                break
+            start = index
+            # The summary request extends the conversation; the model's answer is in the compaction record.
+            add([{k: v for k, v in compaction["request"].items() if k != "extra"}])
+            extra = compaction["response"]["extra"]
         response = message if message.get("object") == "response" else extra.get("response")
         if isinstance(response, dict) and response.get("object") == "response":
             response = dict(response, id=original_response_id(response.get("id", "")))
@@ -164,20 +212,27 @@ def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
                 projection.invalid_response = True
                 break
             projection.responses.append(validated)
-            if message.get("object") != "response":
+            if compaction is not None:
+                projection.summaries.add(len(projection.responses))
+            elif message.get("object") != "response":
                 projection.rejected.add(len(projection.responses))
             projection.history.append(
                 {"input": list(conversation), "timestamp": extra.get("timestamp", response.get("created_at", 0))}
             )
+            transcript_length = len(transcript)
             # A rejected response is evidence of a model call, but mini-SWE does not replay it in the next request.
             if message.get("object") == "response":
-                conversation.extend(response.get("output", []))
+                add(response.get("output", []))
                 for action in extra.get("actions", []):
                     projection.tools.append(
                         NativeToolCall(tool_call_id=action["tool_call_id"], model_index=len(projection.responses))
                     )
+        if compaction is not None:
+            transcript.extend(response.get("output", []))
+            # From here on mini-SWE replays only the system prompt, the task and the summary message.
+            del conversation[PRESERVED_MESSAGES:]
         if message.get("type") == "function_call_output":
-            conversation.append({k: v for k, v in message.items() if k != "extra"})
+            add([{k: v for k, v in message.items() if k != "extra"}])
             tool = _find(projection.tools, message.get("call_id"))
             if tool is not None:
                 error = extra.get("exception_type")
@@ -191,7 +246,7 @@ def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
                 )
                 tool.error_type = error
         elif message.get("role") in {"system", "user", "assistant"}:
-            conversation.append({k: v for k, v in message.items() if k != "extra"})
+            add([{k: v for k, v in message.items() if k != "extra"}])
         elif message.get("role") == "exit" and extra.get("exit_status") == "Submitted" and extra.get("tool_call_id"):
             # mini-SWE submits only after the command exited 0 and saves no observation; the runner's exit message
             # carries the command's output and timing. The model never sees that output: the run ends there.
@@ -202,6 +257,12 @@ def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
                 tool.completed_at = extra.get("completed_at")
                 tool.duration_ms = extra.get("duration_ms")
                 tool.status = "completed"
+    projection.transcript = transcript[:transcript_length]
+    # A missing record would otherwise leave the replaced history in every later request.
+    context = info.get("context") or {}
+    if not isinstance(context, dict) or context.get("n_compactions", 0) != len(projection.summaries):
+        LOG.warning("mini-SWE compaction count does not match the saved trajectory")
+        projection.invalid_response = True
     return projection
 
 
@@ -225,8 +286,8 @@ def observation_records(
     """
     gaps: list[ObservationGap] = []
     if projection.responses:
-        # Each request extends the one before it, so the last request and its response hold the whole conversation.
-        invocation.conversation = _INPUT_ITEMS.validate_python(projection.history[-1]["input"])
+        # Without a compaction this is the last request; with one it also holds what later requests left out.
+        invocation.conversation = _INPUT_ITEMS.validate_python(projection.transcript)
         invocation.conversation.extend(projection.responses[-1].output)
     for index, response in enumerate(projection.responses, start=1):
         if response.id:

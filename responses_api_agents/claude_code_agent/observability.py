@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -25,6 +24,7 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     NeMoGymSummary,
 )
+from nemo_gym.models.token_capture import is_claude_summary_request, matches_claude_summary
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -42,39 +42,6 @@ if TYPE_CHECKING:
 SOURCE = "claude_code"
 # The Claude Code version the shipped configs pin and the parsing below is tested with.
 TESTED_CLAUDE_CODE_VERSION = "2.1.312"
-# Compaction format compatibility: tested with Claude Code 2.1.108 and 2.1.312.
-# This covers the request markers and persisted summary prefix/suffix below;
-# revalidate them together when changing the runtime version.
-_COMPACTION_PROMPT_MARKERS = (
-    "Your task is to create a detailed summary of this conversation.",
-    "Your task is to create a detailed summary of the conversation so far",
-    "Your task is to create a detailed summary of the RECENT portion of the conversation",
-)
-_COMPACTION_SUMMARY_PREFIX = (
-    "This session is being continued from a previous conversation that ran out of context. "
-    "The summary below covers the earlier portion of the conversation.\n\n"
-)
-# Claude Code 2.1.312 names the tools used before the summary between the prefix and the summary.
-_COMPACTION_TOOLS_RE = re.compile(
-    r"<system-reminder>\n<tools-used-before-summary>[^\n]*</tools-used-before-summary>\n</system-reminder>\n"
-)
-_COMPACTION_SUFFIX_RE = re.compile(
-    r"(?:\n\nIf you need specific details from before compaction "
-    r"\(like exact code snippets, error messages, or content you generated\), "
-    r"read the full transcript at: [^\n]+)?"
-    r"(?:\n\nRecent messages are preserved verbatim\.)?"
-    r"(?:\n\nYour REPL VM state has been cleared as part of this compaction\. "
-    r"Variables defined in REPL calls before this point are no longer accessible "
-    r"— redefine any you still need\.)?"
-    r"(?:\n{1,2}Continue the conversation from where it left off without asking the user "
-    r"any further questions\. Resume directly — do not acknowledge the summary, do not recap "
-    r'what was happening, do not preface with "I\'ll continue" or similar\. '
-    r"Pick up the last task as if the break never happened\.)?"
-    r"(?:\n\nThe messages after this summary are the most recent messages from before compaction, kept verbatim\. "
-    r"The summary was written without seeing them, so something it says has not happened yet may already have "
-    r"happened in them\.)?"
-    r"$"
-)
 
 
 def _gap(code: str, *, invocation_id: str | None = None, detail: str | None = None) -> ObservationGap:
@@ -105,23 +72,6 @@ def _text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def _is_compaction_request(request: Any) -> bool:
-    if not isinstance(request, dict):
-        return False
-    messages = request.get("messages")
-    if not isinstance(messages, list) or not messages:
-        return False
-    final_message = messages[-1]
-    if not isinstance(final_message, dict) or final_message.get("role") != "user":
-        return False
-    # Claude Code appends its instruction to the last user message as a text block. A tool result of that message
-    # can quote the instruction and is not read.
-    content = final_message.get("content")
-    blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
-    texts = [block.get("text") for block in blocks if isinstance(block, dict) and block.get("type") == "text"]
-    return any(marker in text for text in texts if isinstance(text, str) for marker in _COMPACTION_PROMPT_MARKERS)
-
-
 def _began_compaction_answer(call: ModelCallRecord) -> bool:
     """Whether the model server began a successful answer to a request for the summary of a compaction.
 
@@ -131,7 +81,7 @@ def _began_compaction_answer(call: ModelCallRecord) -> bool:
         call.dialect == "messages"
         and call.status_code is not None
         and 200 <= call.status_code < 300
-        and _is_compaction_request(call.request)
+        and is_claude_summary_request(call.request)
     )
 
 
@@ -179,27 +129,6 @@ def _messages_text(response: Any) -> str | None:
         if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
     ]
     return "".join(parts) or None
-
-
-def _normalize_compaction_output(text: str) -> str:
-    normalized = re.sub(r"<analysis>[\s\S]*?</analysis>", "", text, count=1)
-    summary = re.search(r"<summary>([\s\S]*?)</summary>", normalized)
-    if summary is not None:
-        normalized = (
-            normalized[: summary.start()] + f"Summary:\n{summary.group(1).strip()}" + normalized[summary.end() :]
-        )
-    return re.sub(r"\n\n+", "\n\n", normalized).strip()
-
-
-def _matches_compaction_summary(summary: str, model_output: str) -> bool:
-    if not summary.startswith(_COMPACTION_SUMMARY_PREFIX):
-        return False
-    summary = summary[len(_COMPACTION_SUMMARY_PREFIX) :]
-    tools = _COMPACTION_TOOLS_RE.match(summary)
-    if tools is not None:
-        summary = summary[tools.end() :]
-    expected = _normalize_compaction_output(model_output)
-    return summary.startswith(expected) and _COMPACTION_SUFFIX_RE.fullmatch(summary[len(expected) :]) is not None
 
 
 def _is_compaction_summary(event: dict[str, Any]) -> bool:
@@ -879,7 +808,7 @@ def associate_claude_code_compaction_calls(
                 and compaction.summary is not None
                 and is_unowned_summary_call(index, model_refs)
                 and (response_text := _messages_text(call.response)) is not None
-                and _matches_compaction_summary(compaction.summary, response_text)
+                and matches_claude_summary(compaction.summary, response_text)
                 and (
                     compaction.before_model_call is None
                     or (before_index is not None and call.call_index > before_index)

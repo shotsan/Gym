@@ -4,7 +4,7 @@ A NeMo Gym responses API agent that integrates the [Mini-SWE-Agent](https://gith
 
 The agent has two independent paths:
 
-- **Agent sessions** run mini-SWE 2.4.6 inside a benchmark's task sandbox through an Environment Server. See
+- **Agent sessions** run mini-SWE 3.1.0 inside a benchmark's task sandbox through an Environment Server. See
   [Agent sessions](#agent-sessions).
 - **`/run`** runs the SWE-Gym pipeline of an NVIDIA mini-swe-agent fork on this server, in Docker or Singularity, and
   grades the result itself. The rest of this README after [Agent sessions](#agent-sessions) describes it.
@@ -30,7 +30,7 @@ The agent has two independent paths:
 ## Agent sessions
 
 [`configs/mini_swe_agent_sandboxed.yaml`](configs/mini_swe_agent_sandboxed.yaml) runs pinned
-[mini-SWE 2.4.6](https://github.com/SWE-agent/mini-swe-agent/tree/v2.4.6) through Gym's agent sessions: its
+[mini-SWE 3.1.0](https://github.com/SWE-agent/mini-swe-agent/tree/v3.1.0) through Gym's agent sessions: its
 `DefaultAgent` with the package's `mini.yaml` prompts, its local environment, and its `litellm_response` model, which
 calls Gym's Model Server with the Responses API. An Environment Server seeds the session, sends the task as one
 `/v1/responses` call behind the session cookie, closes the session, and then verifies. Pair it with a benchmark by
@@ -49,13 +49,26 @@ The step limit (500) and command timeout (30 seconds) in that config follow the 
 template's `step_limit` and `step_timeout` set mini-SWE's `agent.step_limit` and the environment's command timeout;
 `/run` reads the same two fields.
 
+`context_window` (null by default) turns on mini-SWE's compaction. With a number, mini-SWE asks the policy for a
+summary once the last call's `usage.total_tokens`, plus an estimate for newer messages, reaches `compaction_threshold`
+(0.9) of it; later calls send the system prompt, the task, and that summary. The summary call has `tool_choice: none`,
+goes through the same model route, and counts toward `step_limit`. Its response is one of the run's model calls. Token
+capture needs `token_id_capture.rebase_on_output_match: true` to link the calls after a compaction to the ones before.
+
+For a model serving 1,048,576 tokens, `context_window: 1048576` with `step_limit: 1000` and `step_timeout: 30` follows
+the [Artificial Analysis Terminal-Bench-Science methodology](https://artificialanalysis.ai/methodology/intelligence-benchmarking#terminal-bench-science).
+A long response can still exhaust the window before the next check, and missing usage skips the check. Gym checks that
+the carried text matches the saved summary and fails the run when it does not. An empty summary leaves the context
+intact; mini-SWE counts that call without saving its response, so Gym reports usage as unavailable.
+
 **Capability level:** Evaluation. The close bundle already carries Observability evidence (one invocation with model
 calls and conversation, a timed observation for every bash call, the agent sandbox's outcome), but Harness
 Conformance cannot end a mini-SWE run until its scripted provider recognizes the submission command
 ([#5376](https://github.com/NVIDIA-NeMo/Gym/pull/5376)); Observability will be claimed once `mini_swe` is registered
 and passes.
 
-Evaluation only: token IDs and logprobs are not wired up, and training has not been validated. MCP calls in the
+With token capture on, runs export training tokens, also across compactions; Harness Conformance has not been run
+for it. MCP calls in the
 response output are rebuilt from the CLI's records; the model emitted only the bash calls.
 
 ### mini-SWE adapters
@@ -116,7 +129,7 @@ requirements and an owner and agent example.
 The runtime is installed at seed, before the activation, with
 [`SandboxPythonRuntime`](../../nemo_gym/sandbox/python_runtime.py):
 
-- The agent server builds it from [`runtime/requirements.in`](runtime/requirements.in) (mini-SWE 2.4.6, LiteLLM
+- The agent server builds it from [`runtime/requirements.in`](runtime/requirements.in) (mini-SWE 3.1.0, LiteLLM
   1.106.0 with its MCP extra, MCP 2.2.0), constrained to the full lock in
   [`runtime/requirements.txt`](runtime/requirements.txt), and uploads it with a pinned CPython 3.13. The sandbox needs
   no network, no `uv` and no Python of its own: x86_64 or aarch64 Linux with glibc 2.28 or newer (LiteLLM's wheels) or
@@ -127,7 +140,7 @@ The runtime is installed at seed, before the activation, with
 - [`runtime/overrides.txt`](runtime/overrides.txt) leaves out `datasets`, which mini-SWE declares for its batch
   benchmark runners. Agent sessions never import it; without it the runtime is about half the size.
 - A runtime already in the sandbox (`/tmp/nemo-gym-mini-swe-runtime-<key>`, keyed by every pin) is reused only after
-  it imports mini-SWE at version 2.4.6 and its LiteLLM and MCP clients. A new one is checked the same way before it is
+  it imports mini-SWE at version 3.1.0 and its LiteLLM and MCP clients. A new one is checked the same way before it is
   published by an atomic rename, so concurrent or interrupted seeds never expose a partial runtime.
 
 The runner ([`sandbox_runner.py`](sandbox_runner.py)) runs with the runtime's interpreter and `-E -s`, so the task's

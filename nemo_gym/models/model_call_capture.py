@@ -1316,6 +1316,9 @@ class _CaptureMiddleware:
         assistant_message_header: bytes | None = None,
         non_generating_requests: frozenset[tuple[str, str]] = frozenset(),
         capture_gate: "_CaptureGate | None" = None,
+        rebase_on_output_match: bool = False,
+        unresolved_as_root: bool = False,
+        max_context_rewrites_per_rollout: int | None = None,
     ) -> None:
         self._app = app
         self._store = store
@@ -1338,6 +1341,12 @@ class _CaptureMiddleware:
         self._external_staging = external_staging
         self._parent_resolution_mode = parent_resolution_mode
         self._allow_system_suffix = allow_system_suffix
+        # token_id_capture.{rebase_on_output_match, unresolved_as_root,
+        # max_context_rewrites_per_rollout}: threaded onto every CaptureContext
+        # so resolve_parent and the model server see one run-wide decision.
+        self._rebase_on_output_match = rebase_on_output_match
+        self._unresolved_as_root = unresolved_as_root
+        self._max_context_rewrites_per_rollout = max_context_rewrites_per_rollout
         self._capture_ledger: CaptureLedger | None = (
             lineage_store if external_staging and isinstance(lineage_store, CaptureLedger) else None
         )
@@ -1502,6 +1511,9 @@ class _CaptureMiddleware:
                 parent_resolution_mode=self._parent_resolution_mode,
                 allow_system_suffix=self._allow_system_suffix,
                 admitted_at=time.time(),
+                rebase_on_output_match=self._rebase_on_output_match,
+                unresolved_as_root=self._unresolved_as_root,
+                max_context_rewrites_per_rollout=self._max_context_rewrites_per_rollout,
                 agent_instance=agent_instance,
                 model_ref=self._model_ref,
             )
@@ -1862,5 +1874,16 @@ def install_model_call_capture(
         ),
         token_capture_enabled=capture_settings.enabled if capture_settings is not None else False,
         non_generating_requests=non_generating_requests,
+        rebase_on_output_match=(
+            capture_settings.token_id_capture.rebase_on_output_match if capture_settings is not None else False
+        ),
+        unresolved_as_root=(
+            capture_settings.token_id_capture.unresolved_as_root if capture_settings is not None else False
+        ),
+        max_context_rewrites_per_rollout=(
+            capture_settings.token_id_capture.max_context_rewrites_per_rollout
+            if capture_settings is not None
+            else None
+        ),
     )
     return capture_ledger if external_staging else None

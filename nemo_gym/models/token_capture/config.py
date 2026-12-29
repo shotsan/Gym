@@ -184,12 +184,81 @@ class TokenCaptureSettings(BaseModel):
     # Every backend stages a canonical delta before returning coordinates.
     # ``dynamo_worker`` serves the policy model server, which sets ``dynamo_frontend: true``.
     external_staging_backend: ExternalStagingBackend = "vllm_worker"
+    # Admit a harness context rewrite as a new capture root instead of poisoning the rollout.
+    #
+    # OpenCode compaction rewrites the context twice per boundary. (A) The summary call S runs
+    # on the head of the history with every tool output truncated to 2 000 chars: same
+    # model-authored turns as the last head call c_k, different tool results, so its context
+    # digest fails. (B) S's output (the summary) becomes the newest model-authored item of the
+    # next request, rendered on a much shorter context ([system, user "What did we do so far?",
+    # assistant(summary), optional retained tail, user "Continue ..."]); later summary requests
+    # hide the previous summary and carry the last post-compaction output as their newest item.
+    # Neither request matches a verified continuation, so by default both are recorded as
+    # ``unresolved_parent`` and the whole rollout is finalized as a placeholder. With this flag
+    # the resolver admits each as a ``text`` root whose ``CallRecord`` carries
+    # ``boundary_parent_call_id``: for (A) the call whose turns it repeats (tool-result-tolerant
+    # digest verifies, boundary = c_k); for (B) the committed call that produced the most
+    # recently committed output the request carries, provided it ran on a longer context than
+    # that item's position (boundary = S, or the last post-compaction call). The new root reuses
+    # no tokens; the boundary only orders the rollout's segments (three roots per compaction:
+    # the ordinary chain, the summary call, the post-compaction chain). Ambiguous output matches
+    # and edited user or assistant turns stay unresolved. Requires ``external_staging``. Ordinary
+    # (``parent_resolution: fingerprint``) capture only: refused with ``source_history``, whose
+    # candidate admission never consults the resolver (this also holds for the two knobs below).
+    rebase_on_output_match: bool = False
+    # Admit ANY unresolved continuation as a plain ``text`` root (no boundary link, no failure
+    # row). This is the blunt instrument: it also fixes compaction, but it silently accepts a
+    # genuinely edited or corrupted history (rewritten assistant text, altered tool results) as a
+    # fresh root, so earlier policy-generated tokens re-enter training as prompt context with no
+    # verified lineage and no signal that anything went wrong. Prefer ``rebase_on_output_match``,
+    # which keeps that guarantee; enable this only for harnesses whose rewrites cannot be
+    # fingerprinted.
+    unresolved_as_root: bool = False
+    # Upper bound on the number of distinct context rewrites (distinct ``boundary_parent_call_id``
+    # values among committed rows) one rollout may hold; a retried request under an already
+    # committed boundary is never refused. One OpenCode compaction commits TWO rewrites (the
+    # summary request and the post-compaction request; a ``compaction.prune`` that clears old tool
+    # outputs commits one more), so a bound of 2N allows N compactions and the next summary request
+    # gets the empty length completion. The cap counts rewrites, not compactions: a harness-side
+    # compaction count to report next to it is N, not 2N.
+    # Requires ``rebase_on_output_match``. When the bound is reached the next rebased request is
+    # NOT admitted and is NOT recorded as a failure; the capture context is marked
+    # ``compaction_cap_exceeded`` and the vLLM model server answers it with the same empty
+    # ``finish_reason="length"`` completion it uses for a context-length overflow, without
+    # forwarding to the engine, so the harness ends its turn cleanly and the rollout is scored on
+    # the work done so far (the v1 "max compaction is scored, not masked" rule). ``None`` means
+    # unlimited.
+    max_context_rewrites_per_rollout: int | None = Field(default=None, ge=1)
     # Name of the environment variable containing the manifest-route bearer token.
     # The serving process reads the token without adding it to serialized configuration.
     control_auth_token_env: str = Field(
         default="NEMO_GYM_TOKEN_CAPTURE_CONTROL_TOKEN",
         min_length=1,
     )
+
+    @model_validator(mode="after")
+    def _validate_context_rewrite_settings(self) -> "TokenCaptureSettings":
+        if self.max_context_rewrites_per_rollout is not None and not self.rebase_on_output_match:
+            raise ValueError(
+                "token_id_capture.max_context_rewrites_per_rollout counts rebased roots and therefore "
+                "requires token_id_capture.rebase_on_output_match: true"
+            )
+        # Only the external-staging admission path (``resolve_parent`` -> ``CaptureAdmission``)
+        # turns a REBASED / unresolved-as-root resolution into a text root with the right
+        # custody columns. The legacy local-capture builder has no REBASED branch and would
+        # fall through to token-prefix matching, so these knobs are refused without it.
+        for name in ("rebase_on_output_match", "unresolved_as_root"):
+            if getattr(self, name) and not self.external_staging:
+                raise ValueError(f"token_id_capture.{name} requires token_id_capture.external_staging: true")
+            # ``parent_resolution: source_history`` (framework-owned context) admits every call through
+            # source-prefix candidates (``sink._admit_candidate``) and never consults the fingerprint
+            # resolver, so these knobs (and the cap, which requires rebase) would be silently inert there.
+            if getattr(self, name) and self.parent_resolution == "source_history":
+                raise ValueError(
+                    f"token_id_capture.{name} applies to ordinary fingerprint capture only and cannot be "
+                    "combined with token_id_capture.parent_resolution: source_history"
+                )
+        return self
 
     def resolve_control_auth_token(self) -> str:
         """Read the control secret without serializing it into run config."""

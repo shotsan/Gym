@@ -3,7 +3,7 @@
 """The in-sandbox runner: how a run ends, the supervisor's stop, and task MCP servers.
 
 The runner needs only the standard library to start; mini-SWE itself is imported from the sandbox runtime. Tests that
-run real mini-SWE 2.4.6 need that runtime's interpreter in ``MINI_SWE_RUNTIME_PYTHON``, a venv built from
+run real mini-SWE 3.1.0 need that runtime's interpreter in ``MINI_SWE_RUNTIME_PYTHON``, a venv built from
 ``runtime/requirements.in`` with ``-c runtime/requirements.txt --override runtime/overrides.txt``; conftest.py builds
 one when ``uv`` is on PATH.
 """
@@ -28,7 +28,7 @@ from responses_api_agents.mini_swe_agent.trajectory import project
 RUNNER = Path(sandbox_runner.__file__)
 RUNTIME_PYTHON = os.environ.get("MINI_SWE_RUNTIME_PYTHON")
 needs_runtime = pytest.mark.skipif(
-    not RUNTIME_PYTHON, reason="set MINI_SWE_RUNTIME_PYTHON to a mini-SWE 2.4.6 runtime"
+    not RUNTIME_PYTHON, reason="set MINI_SWE_RUNTIME_PYTHON to a mini-SWE 3.1.0 runtime"
 )
 HARNESS_VARIABLES = (
     "MSWEA_GLOBAL_CONFIG_DIR",
@@ -227,14 +227,17 @@ def test_main_removes_the_staged_input_before_the_run(tmp_path, monkeypatch) -> 
     assert seen == [False]
 
 
-# -- real mini-SWE 2.4.6 ---------------------------------------------------------------------------------------------
+# -- real mini-SWE 3.1.0 ---------------------------------------------------------------------------------------------
 
 
 class ScriptedModel(ThreadingHTTPServer):
     """A Responses API endpoint that answers with scripted bash calls and records each request."""
 
-    def __init__(self, commands: list[str], *, hang_after: int | None = None):
+    def __init__(self, commands: list[str], *, hang_after: int | None = None, summary: str = ""):
         self.commands = list(commands)
+        # The answer to a call that may not use tools, which is how mini-SWE asks for a compaction summary.
+        self.summary = summary
+        self.responses: list[dict] = []
         self.requests: list[dict] = []
         self.hang_after = hang_after
         super().__init__(("127.0.0.1", 0), _ScriptedHandler)
@@ -255,34 +258,45 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
         index = len(server.requests) - 1
         if server.hang_after is not None and index >= server.hang_after:
             time.sleep(60)
-        command = server.commands[min(index, len(server.commands) - 1)]
+        summarizing = body.get("tool_choice") == "none"
+        step = sum(request["body"].get("tool_choice") != "none" for request in server.requests) - 1
+        command = server.commands[min(step, len(server.commands) - 1)]
+        # Like a tokenizer, so that the reported usage follows the context mini-SWE really sent.
+        input_tokens = len(json.dumps(body["input"])) // 4
+        message = {
+            "type": "message",
+            "id": f"msg_{index}",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": server.summary, "annotations": []}],
+        }
+        call = {
+            "type": "function_call",
+            "id": f"fc_{index}",
+            "call_id": f"call_{index}",
+            "name": "bash",
+            "arguments": json.dumps({"command": command}),
+            "status": "completed",
+        }
         response = {
             "id": f"resp_{index}",
             "object": "response",
             "created_at": 1,
             "model": body.get("model", "m"),
             "status": "completed",
-            "output": [
-                {
-                    "type": "function_call",
-                    "id": f"fc_{index}",
-                    "call_id": f"call_{index}",
-                    "name": "bash",
-                    "arguments": json.dumps({"command": command}),
-                    "status": "completed",
-                }
-            ],
+            "output": [message if summarizing else call],
             "parallel_tool_calls": True,
             "tool_choice": "auto",
             "tools": [],
             "usage": {
-                "input_tokens": 3,
+                "input_tokens": input_tokens,
                 "input_tokens_details": {"cached_tokens": 0},
                 "output_tokens": 2,
                 "output_tokens_details": {"reasoning_tokens": 0},
-                "total_tokens": 5,
+                "total_tokens": input_tokens + 2,
             },
         }
+        server.responses.append(response)
         data = json.dumps(response).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -306,7 +320,9 @@ def scripted_model():
         server.shutdown()
 
 
-def stage_run(tmp_path: Path, model: ScriptedModel, *, command_timeout: int = 30) -> tuple[Path, Path, Path]:
+def stage_run(
+    tmp_path: Path, model: ScriptedModel, *, command_timeout: int = 30, context_window: int | None = None
+) -> tuple[Path, Path, Path]:
     session_dir, workdir, home = tmp_path / "session", tmp_path / "task", tmp_path / "home"
     for directory in (session_dir, workdir, home):
         directory.mkdir()
@@ -314,12 +330,17 @@ def stage_run(tmp_path: Path, model: ScriptedModel, *, command_timeout: int = 30
     staged = payload(
         session_dir,
         config={
-            "agent": {"step_limit": 5, "cost_limit": 0},
+            "agent": {
+                "step_limit": 12,
+                "cost_limit": 0,
+                "context": {"context_class": "compact" if context_window else "full"},
+            },
             "environment": {"cwd": str(workdir), "timeout": command_timeout},
             "model": {
                 "model_class": "litellm_response",
                 "model_name": "openai/served-model",
                 "cost_tracking": "ignore_errors",
+                **({"context_window": context_window} if context_window else {}),
                 "model_kwargs": {
                     "api_base": model.base_url,
                     "api_key": "gym",
@@ -455,6 +476,73 @@ def test_a_background_process_holding_stdout_open_does_not_hang_the_run(tmp_path
     first = next(m for m in trajectory["messages"] if m.get("type") == "function_call_output")
     # mini-SWE kills the command's process group at the command timeout, background job included.
     assert first["extra"]["exception_type"] == "TimeoutExpired"
+
+
+SUBMIT = "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+# About 2,000 tokens of output, so a few steps fill a small context window.
+FILL = "head -c 8000 /dev/zero | tr '\\0' x"
+
+
+@needs_runtime
+def test_real_mini_swe_compacts_twice_and_then_submits(tmp_path, scripted_model) -> None:
+    model = scripted_model([f"{FILL}; echo {n}" for n in range(5)] + [SUBMIT], summary="\n\nWrote nothing yet.\n")
+    session_dir, workdir, home = stage_run(tmp_path, model, context_window=5000)
+
+    process = launch(session_dir, workdir, home)
+    log, _ = process.communicate(timeout=120)
+
+    assert process.returncode == 0, log.decode()
+    trajectory = json.loads((session_dir / "trajectory.json").read_text())
+    assert trajectory["info"]["exit_status"] == "Submitted"
+    assert trajectory["info"]["context"]["n_compactions"] == 2
+    bodies = [request["body"] for request in model.requests]
+    kinds = ["summary" if sent.get("tool_choice") == "none" else "step" for sent in bodies]
+    assert kinds == ["step", "step", "summary", "step", "step", "summary", "step", "step"]
+    # Every call, summaries included, goes through the rollout's URL with its owner and offers the same tools.
+    assert {request["path"] for request in model.requests} == {"/ng-rollout/rollout-7/v1/responses"}
+    assert {request["headers"]["x-session-id"] for request in model.requests} == {"rollout-7"}
+    assert all(sent["tools"] == bodies[0]["tools"] and sent["max_output_tokens"] == 8 for sent in bodies)
+    # The summary request extends the previous one; the call after it starts from three messages.
+    assert bodies[2]["input"][: len(bodies[1]["input"])] == bodies[1]["input"]
+    assert bodies[3]["input"][:2] == bodies[0]["input"] and len(bodies[3]["input"]) == 3
+    assert "<summary>\nWrote nothing yet.\n</summary>" in str(bodies[3]["input"][2]["content"]).replace("\\n", "\n")
+
+    projection = project(trajectory, [])
+    assert [response.id for response in projection.responses] == [f"resp_{n}" for n in range(8)]
+    assert (projection.summaries, projection.model_calls) == ({3, 6}, 8)
+    assert projection.usage.total_tokens == sum(r["usage"]["total_tokens"] for r in model.responses)
+    sent_items = [len(sent["input"]) for sent in bodies]
+    assert [len(call["input"]) for call in projection.history] == sent_items
+
+
+@needs_runtime
+def test_real_mini_swe_keeps_the_whole_history_without_a_context_window(tmp_path, scripted_model) -> None:
+    model = scripted_model([f"{FILL}; echo {n}" for n in range(5)] + [SUBMIT])
+    session_dir, workdir, home = stage_run(tmp_path, model)
+
+    process = launch(session_dir, workdir, home)
+    log, _ = process.communicate(timeout=120)
+
+    assert process.returncode == 0, log.decode()
+    sizes = [len(request["body"]["input"]) for request in model.requests]
+    assert sizes == [2, 4, 6, 8, 10, 12]
+
+
+@needs_runtime
+def test_an_empty_summary_leaves_the_history_whole_and_the_run_goes_on(tmp_path, scripted_model) -> None:
+    model = scripted_model([f"{FILL}; echo {n}" for n in range(3)] + [SUBMIT], summary="")
+    session_dir, workdir, home = stage_run(tmp_path, model, context_window=5000)
+
+    process = launch(session_dir, workdir, home)
+    log, _ = process.communicate(timeout=120)
+
+    assert process.returncode == 0, log.decode()
+    trajectory = json.loads((session_dir / "trajectory.json").read_text())
+    assert trajectory["info"]["exit_status"] == "Submitted"
+    assert trajectory["info"]["context"]["n_compactions"] == 0
+    # Two summary attempts were billed and not saved.
+    assert trajectory["info"]["model_stats"]["api_calls"] == len(model.requests) == 6
+    assert project(trajectory, []).usage is None
 
 
 def test_a_model_failure_records_the_http_status_of_its_answer(tmp_path, monkeypatch) -> None:

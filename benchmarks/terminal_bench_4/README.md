@@ -13,7 +13,7 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
 
 ## Profiles
 
-- `terminal_bench_4` (`miniswe.yaml`): mini-SWE **2.4.6** `DefaultAgent`, with upstream
+- `terminal_bench_4` (`miniswe.yaml`): mini-SWE **3.1.0** `DefaultAgent`, with upstream
   `mini.yaml` prompts, native bash tool calls through Gym's Responses model
   adapter, and task-local MCP CLI, in
   [`mini_swe_agent`](../../responses_api_agents/mini_swe_agent/README.md#agent-sessions)

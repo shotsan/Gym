@@ -20,17 +20,19 @@ from __future__ import annotations
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, ClassVar, Literal, Self
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StrictBool,
     StrictFloat,
     StrictInt,
     StrictStr,
     ValidationInfo,
+    model_serializer,
     model_validator,
 )
 from typing_extensions import TypedDict
@@ -66,6 +68,8 @@ RootReason = Literal[
     "non_user_suffix",
     "render_options_changed",
     "worker_rooted",
+    # A verified summary was carried as user context into the next request.
+    "summary_rebase",
     # More than one recorded call of the request's own agent instance and model server is a candidate.
     "ambiguous_candidate",
     # The only matching call was served by another model server for the same agent instance.
@@ -253,6 +257,16 @@ class GenerationCutContinuation(_WireModel):
         return self
 
 
+def _validate_summary_boundary(row: CaptureAdmission | CallRecord) -> None:
+    if row.root_reason == "summary_rebase" and row.boundary_parent_call_id is None:
+        raise ValueError("summary_rebase requires a boundary_parent_call_id")
+    if row.retained_tail_call_id is not None:
+        if row.root_reason != "summary_rebase":
+            raise ValueError("retained_tail_call_id requires a summary_rebase")
+        if row.retained_tail_call_id in (row.model_call_id, row.boundary_parent_call_id):
+            raise ValueError("retained_tail_call_id must name a different call from the summary and its carrier")
+
+
 class CaptureAdmission(_RolloutIdAlias, _WireModel):
     """Gate-to-worker identity and exact-prefix contract for one model call.
 
@@ -277,11 +291,34 @@ class CaptureAdmission(_RolloutIdAlias, _WireModel):
     # Gym matched source history; RL qualifies the actual renderer when needed.
     requires_empty_tool_content_equivalence: StrictBool | None = None
     root_reason: RootReason | None = None
+    # Context-rewrite (compaction) boundary of a ``text`` root admitted as ``REBASED``
+    # (``token_id_capture.rebase_on_output_match``): the earlier committed call of the same
+    # rollout whose output the harness rebased this request's context onto (OpenCode rebases
+    # the session onto its own summary). Never set on a ``token_in`` or ``candidate``
+    # admission; the new root shares no tokens with that call. Omitted from the wire form
+    # when ``None``, so every other admission serializes exactly as before the field existed.
+    boundary_parent_call_id: Identifier | None = None
+    # Last original call whose output the harness preserved alongside a verified summary.
+    retained_tail_call_id: Identifier | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_admission(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result = handler(self)
+        if isinstance(result, dict):
+            for name in ("boundary_parent_call_id", "retained_tail_call_id"):
+                if result.get(name) is None:
+                    result.pop(name, None)
+        return result
 
     @model_validator(mode="after")
     def _validate_prefix_contract(self) -> Self:
+        _validate_summary_boundary(self)
         if any(token_id < 0 for token_id in self.required_prefix_token_ids):
             raise ValueError("required_prefix_token_ids must be non-negative")
+        if self.boundary_parent_call_id is not None and self.mode != "text":
+            raise ValueError("boundary_parent_call_id is only valid on a text (root) admission")
+        if self.boundary_parent_call_id is not None and self.boundary_parent_call_id == self.model_call_id:
+            raise ValueError("boundary_parent_call_id cannot name the admitted call itself")
         if self.mode == "candidate":
             if self.request_replay is None or self.candidate_replay is None:
                 raise ValueError("candidate admission requires source request and predecessor evidence")
@@ -641,6 +678,21 @@ class CallRecord(_DigestWireModel, OmitsAbsentIdentity):
     agent_kind: Identifier | None = None
     model_ref: ModelRef | None = None
 
+    # For a ``text`` root admitted at a context-rewrite (compaction) boundary: the committed call of
+    # the same rollout whose output this root's context was rebased onto. A non-token link: the
+    # chains share no tokens, but the boundary orders the rollout's segments
+    # (``verify_and_linearize_all``) and lets terminal selection follow the session across the
+    # rewrite. ``None`` for every other row, and then omitted from the serialized row, so a manifest
+    # without context rewrites is byte-identical to one written before the column existed. After a
+    # checkpoint restore it may name a call carried over from an earlier attempt (a row with
+    # ``source_capture_key`` set); both rows share one manifest.
+    boundary_parent_call_id: Identifier | None = None
+
+    # Original call ending the verbatim tail retained beside a summary, if any.
+    retained_tail_call_id: Identifier | None = None
+
+    omitted_when_none: ClassVar[tuple[str, ...]] = ("boundary_parent_call_id", "retained_tail_call_id")
+
     # Rows written before the rename carry ``source_capture_key`` as ``capture_key``.
     @model_validator(mode="before")
     @classmethod
@@ -654,8 +706,13 @@ class CallRecord(_DigestWireModel, OmitsAbsentIdentity):
 
     @model_validator(mode="after")
     def _validate_lengths(self) -> Self:
+        _validate_summary_boundary(self)
         if self.delta_len == 0 or self.cum_len != self.prev_len + self.delta_len:
             raise ValueError("manifest lengths must describe a non-empty contiguous delta")
+        if self.boundary_parent_call_id is not None and self.parent_call_id is not None:
+            raise ValueError("boundary_parent_call_id is only valid on a parentless (root) manifest row")
+        if self.boundary_parent_call_id is not None and self.boundary_parent_call_id == self.model_call_id:
+            raise ValueError("boundary_parent_call_id cannot name the row itself")
         if self.parent_call_id is None and self.prev_len != 0:
             raise ValueError("a parentless manifest row must have prev_len == 0")
         if self.parent_call_id is not None and self.prev_len == 0:

@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         project_main_chain_response,
         run_builder,
     )
+    from nemo_gym.models.token_capture.claude_compaction import is_claude_summary_request, matches_claude_summary
     from nemo_gym.models.token_capture.completion import completion_items
     from nemo_gym.models.token_capture.config import TokenCaptureConfig, token_capture_config
     from nemo_gym.models.token_capture.conformance import ConformanceError, ConformanceWarning, run_conformance
@@ -140,6 +141,8 @@ if TYPE_CHECKING:
 # Each name's submodule loads on first use.
 # Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "is_claude_summary_request": "claude_compaction",
+    "matches_claude_summary": "claude_compaction",
     "CAPTURE_REFUSAL_HEADER": "protocols",
     "CONTEXT_LENGTH_EXCEEDED_ERROR_CODE": "records",
     "CallRecord": "staging.records",

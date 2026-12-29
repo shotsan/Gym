@@ -37,27 +37,120 @@ A delivered chain contains exactly the tokens the policy emitted over the record
 The hashes ignore reasoning and selected items that a harness may omit when it echoes model output.
 These differences do not change the captured token sequence.
 Ambiguous matches remain unresolved rather than risking tokens from the wrong call.
+
+Claude Code carries a user-text wrapper, which bypasses the generic output
+rules. A unique normalized summary must match in the same capture, agent
+and model. A retained tool turn belongs to the sibling branch and is trained
+in its original context, not on the rewritten prompt.
+
+Context rewrites (``rebase_on_output_match``)
+--------------------------------------------
+A harness may rewrite the context around the model's own output. OpenCode compaction does it
+twice per boundary. When the caller opts in and the continuation pass (the strict fingerprint and
+the tool-call-turn fallback) verified no parent, three further rules may resolve ``REBASED``, naming a committed call as the *boundary parent*; the
+request is then admitted as a token-free ``text`` root.
+
+Rule A (context rewrite): the request's model-authored turns equal exactly one committed
+call's continuation fingerprint but its recorded context digest does not verify, while the
+tool-result-tolerant digest (``conversation_digest_without_tool_results``) over the same
+``context_len`` items does. The harness kept every model-authored turn and rewrote only tool
+outputs: OpenCode's summary request truncates each tool output to 2 000 chars, and
+``compaction.prune`` clears old ones. Boundary = that call.
+
+Rule B (output rebase): for every model-authored item of the request, look its fingerprint up
+among committed ``output_fingerprint`` values. Items matching no row are ignored; items
+matching several rows are ambiguous, unless they repeat a text (below). Among the unambiguous
+items take the one whose row was committed most recently (the most recent model output the
+request carries) and require that row's ``context_len`` to exceed the item's position (its
+output moved onto a shorter context). Boundary = that row. This is the first post-compaction
+request (the summary is the newest output, the retained tail is older) and the second summary
+request (the previous summary is hidden; the newest output is the last post-compaction call).
+No unambiguous item but at least one ambiguous item is ``rebase_ambiguous``, and so is an
+ambiguous item whose candidate rows include one committed after the chosen row: the newest
+output the request carries may then be the ambiguous one (a byte-identical summary retry
+beside a retained tail), and rebasing onto the older tail call would mislabel the boundary and
+strand the real summary row, so the request fails closed instead. A newest row at the same or a
+shallower depth is a retry, not a rewrite, and stays ``rebase_context_not_longer``; nothing
+matching is ``no_match``.
+
+A repeated text is an item that is a plain text turn (some text, no tool call) and matches
+several rows, each recorded on a different context: the session wrote the same text again, as
+when OpenCode's update summary copies the previous summary byte for byte. A session's request
+carries its own newest output, so the item stands for the newest of those rows
+(``collapse_repeated_texts``) and the rows before it are copies the session moved past. Every
+position of the text is checked against that row, so a repeated summary that sits under the
+whole uncompacted history (OpenCode reparents a summary it redoes after a mid-compaction
+relaunch) stays ``rebase_context_not_longer``, exactly as a redone summary with new text does.
+The other ambiguities stay: rows on one context answered one request (a retry; which answer
+the harness kept is unknown), every empty or reasoning-only turn has the same fingerprint, and
+equal tool-call turns need equal call ids. The choice moves no tokens: a ``REBASED`` request is
+a token-free root, and its boundary only names the call its segment follows.
+
+Recency is commit order (ledger row order / index insertion order), not ``context_len``: a
+post-compaction chain restarts with a short context, so ``context_len`` cannot order outputs
+across a boundary, and with a multi-call retained tail the last tail call's context is longer
+than the summary call's.
+
+Rule C (tool-call rewrite), tried only when rules A and B name no boundary: the request
+continues exactly one committed call whose output the harness repaired in place. Its leading
+``context_len`` items verify against the call's recorded context (exactly, or up to tool-result
+payloads as in rule A), and the items after them carry the call's output with the same text and
+tool-call ids (``tool_call_rewrite_key``) but a different ``assistant_fingerprint``: a tool
+call's name or arguments changed, and nothing model-authored follows. OpenCode does this to a
+call of a tool it does not have: it stores and re-sends the call as one to its ``invalid`` tool
+(the original name and the error as arguments, the call id kept), so the next request could
+never continue the call token for token. Boundary = that call; the resolution's ``reason`` is
+``tool_call_rewrite``. An edited text or a changed call id is not a repair and stays unresolved.
+OpenCode's ``invalid`` placeholder with exactly ``{"tool", "error"}`` arguments is already read back
+by the tool-call-turn fallback (``echoed_tool_call_turn_fingerprints``), which resolves the request
+as an ordinary token continuation; rule C only catches repairs that fallback does not read.
+
+Rule D (mini-SWE compaction): mini-SWE 3 continues from its system prompt, its task and one user
+message that wraps the summary, so the request carries no model-authored item and rules A to C cannot
+see it. A committed call whose request ended with mini-SWE's summary prompt is indexed by its stripped
+text (``mini_swe_summary_key``); the newest one that wrote the wrapped text, from a longer context than
+the compacted prefix, is the boundary. No match leaves the request the plain root it already was: the
+text only links two segments, it never admits tokens.
+
+A checkpoint restore installs the exported ledger rows of an attempt, in commit order and
+otherwise verbatim apart from the ``source_capture_key`` stamp, as the ledger of the next attempt
+(``FileLineageStore.import_rows_many``). Every column the rules read (``fingerprint``,
+``context_len``, ``context_digest``, ``context_digest_relaxed``, ``output_fingerprint``,
+``output_rewrite_key``, ``fingerprint_version``, ``boundary_parent_call_id``) rides along, so a
+relaunched harness's request resolves against the carried-over rows exactly as it would have
+against the original ledger, and the cap counts the boundaries committed before the checkpoint.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import orjson
 
 from nemo_gym.core.episode_types import EpisodeId
+from nemo_gym.models.token_capture.claude_compaction import (
+    is_claude_summary_request,
+    matches_summary_key,
+    summary_carrier,
+    summary_key,
+)
 from nemo_gym.models.token_capture.fingerprint import (
     FINGERPRINT_VERSION,
     assistant_fingerprint,
     conversation_digest,
+    conversation_digest_without_tool_results,
     echoed_tool_call_turn_fingerprints,
+    item_text,
+    retained_tools_key,
+    tool_call_rewrite_key,
     tool_call_turn_fingerprint,
     trailing_assistant_turn,
 )
@@ -107,6 +200,18 @@ def _log_late_write_dropped(rollout_id: str, model_call_id: str, staging_key: st
     )
 
 
+# Unresolved reasons produced by the context-rewrite (rebase) pass.
+REBASE_AMBIGUOUS_REASON = "rebase_ambiguous"
+REBASE_CONTEXT_NOT_LONGER_REASON = "rebase_context_not_longer"
+# mini-SWE 3.1.0's compaction prompt and message (``minisweagent.context.compact``).
+_MINI_SWE_SUMMARY_PROMPT_PREFIX = "Your context window is almost full, so the conversation so far will be replaced by "
+_MINI_SWE_COMPACTION_PREFIX = "[Context compaction] "
+_MINI_SWE_SUMMARY_OPEN = "\n<summary>\n"
+_MINI_SWE_SUMMARY_CLOSE = "\n</summary>"
+# The reason a ``REBASED`` resolution carries when rule C (a tool call repaired in place) named the boundary.
+TOOL_CALL_REWRITE_REASON = "tool_call_rewrite"
+
+
 def _custody_columns(record: CallRecord, staging_chain: tuple[str, ...] | list[str] = ()) -> dict:
     """Return the ledger custody columns for one committed ``CallRecord``.
 
@@ -140,8 +245,30 @@ def _custody_columns(record: CallRecord, staging_chain: tuple[str, ...] | list[s
         "last_output_item": record.last_output_item,
         "root_reason": record.root_reason,
         "source_capture_key": record.source_capture_key,
+        **({"retained_tail_call_id": record.retained_tail_call_id} if record.retained_tail_call_id else {}),
         **CallIdentity(agent_instance=record.agent_instance, model_ref=record.model_ref).columns(),
+        # Written only on a REBASED (context-rewrite) root, so every other row keeps its exact shape;
+        # ``_manifest_from_rows`` reads an absent column as ``None``.
+        **(
+            {"boundary_parent_call_id": record.boundary_parent_call_id}
+            if record.boundary_parent_call_id is not None
+            else {}
+        ),
     }
+
+
+# Lineage-only ledger columns added after rows were already being written. A replayed commit of a row
+# written before a column existed compares equal without it (the reader cannot backfill it safely).
+_LATER_LINEAGE_ONLY_COLUMNS = frozenset(
+    {
+        "tool_call_turn_fingerprint",
+        "context_digest_relaxed",
+        "output_rewrite_key",
+        "summary_key",
+        "mini_swe_summary_key",
+        "retained_tools_key",
+    }
+)
 
 
 def _manifest_from_rows(capture_key: str, rows: list[dict]) -> dict:
@@ -236,6 +363,9 @@ def _manifest_from_rows(capture_key: str, rows: list[dict]) -> dict:
                     source_capture_key=row.get("source_capture_key"),
                     # A row written before the column existed reads as an unstated reason.
                     finish_reason=row.get("finish_reason") or None,
+                    # Set on a REBASED (context-rewrite) root; absent on every other row.
+                    retained_tail_call_id=row.get("retained_tail_call_id"),
+                    boundary_parent_call_id=row.get("boundary_parent_call_id") or None,
                     **identity,
                 )
             )
@@ -313,6 +443,198 @@ class LineageNode:
     chain_hash: str = ""
     alias_lookup_fingerprint: str = ""
     alias_lookup_context_digest: str = ""
+    # ``assistant_fingerprint`` of this call's own response items; the lookup
+    # key of the context-rewrite pass. Empty when unknown.
+    output_fingerprint: str = ""
+    # ``conversation_digest_without_tool_results`` of the same request items as
+    # ``context_digest``. Empty on rows written before the column existed;
+    # rule A of the context-rewrite pass is then unavailable for that row.
+    context_digest_relaxed: str = ""
+    # ``tool_call_rewrite_key`` of this call's own response items; rule C of
+    # the context-rewrite pass. Empty when the output has no tool call or the
+    # row predates the column.
+    output_rewrite_key: str = ""
+    boundary_parent_call_id: str | None = None
+    summary_key: str = ""
+    # ``mini_swe_summary_key`` of this call; rule D of the context-rewrite pass.
+    mini_swe_summary_key: str = ""
+    retained_tools_key: str = ""
+    retained_tail_call_id: str | None = None
+
+    def rebased(self, reason: str) -> LineageResolution:
+        """Return a text-root decision without materializing the rewritten prefix."""
+        return LineageResolution(
+            ParentResolutionStatus.REBASED,
+            reason=reason,
+            boundary_parent_call_id=self.call_id,
+            retained_tail_call_id=self.retained_tail_call_id,
+        )
+
+
+def mini_swe_summary_key(request_items: Sequence[dict], response_items: Sequence[dict]) -> str:
+    """Key the answer to mini-SWE's summary prompt by the text mini-SWE carries on, or "" for any other call.
+
+    mini-SWE joins the text of the answer's messages and strips it.
+    """
+    request = request_items[-1] if request_items else None
+    if not isinstance(request, dict) or request.get("role") != "user":
+        return ""
+    if not item_text(request).startswith(_MINI_SWE_SUMMARY_PROMPT_PREFIX):
+        return ""
+    parts = []
+    for item in response_items:
+        if item.get("role") == "assistant":
+            content = item.get("content") or []
+            blocks = [{"text": content}] if isinstance(content, str) else content
+            parts += [block["text"] for block in blocks if isinstance(block.get("text"), str)]
+    text = "".join(parts).strip()
+    return hashlib.sha256(text.encode()).hexdigest() if text else ""
+
+
+def mini_swe_summary(messages: list[dict]) -> tuple[str, int]:
+    """Return the summary mini-SWE's compaction message carries and the length of the prefix it ends, or ("", 0).
+
+    Feedback on rejected responses can follow the message. The task itself is never read, only user messages after it.
+    """
+    users = 0
+    for position, item in enumerate(messages):
+        if not isinstance(item, dict) or item.get("role") != "user":
+            continue
+        users += 1
+        text = item_text(item)
+        if users > 1 and text.startswith(_MINI_SWE_COMPACTION_PREFIX):
+            _, opened, rest = text.partition(_MINI_SWE_SUMMARY_OPEN)
+            summary, closed, tail = rest.rpartition(_MINI_SWE_SUMMARY_CLOSE)
+            return (summary, position + 1) if opened and closed and not tail else ("", 0)
+    return "", 0
+
+
+def rebase_lookup_keys(messages: list[dict]) -> list[tuple[int, str]]:
+    """Return ``(position, fingerprint)`` for every model-authored item of the request.
+
+    Items are identified exactly as ``assistant_fingerprint`` identifies
+    model-authored turns (an ``assistant`` role or a Responses ``function_call``),
+    so each key equals the ``output_fingerprint`` a single-item response recorded.
+    Empty when the request has no model-authored item.
+    """
+    keys: list[tuple[int, str]] = []
+    for position, message in enumerate(messages or []):
+        fingerprint = assistant_fingerprint([message])
+        if fingerprint:
+            keys.append((position, fingerprint))
+    return keys
+
+
+def collapse_repeated_texts(
+    messages: list[dict],
+    matched_items: list[tuple[int, list[tuple[str, int, int]]]],
+    context_digests: Mapping[str, str],
+) -> list[tuple[int, list[tuple[str, int, int]]]]:
+    """Reduce every repeated text among rule B's ``matched_items`` to the newest row that wrote it.
+
+    ``matched_items`` is ``select_rebase_boundary``'s input for the request ``messages``, and
+    ``context_digests`` maps each matched call id to its recorded ``context_digest``. A repeated text
+    is an item that is a plain text turn (some text, no tool call) and matched several rows, each
+    recorded on a different context; it keeps its position and only its newest row (module docs).
+    Every other item is returned unchanged, so its ambiguity stays: rows on one context are answers
+    to one request, empty or reasoning-only turns share one fingerprint, and tool-call turns match
+    only with equal call ids.
+    """
+    collapsed: list[tuple[int, list[tuple[str, int, int]]]] = []
+    for position, rows in matched_items:
+        digests = {context_digests.get(call_id) or "" for call_id, _, _ in rows}
+        if (
+            len(rows) > 1
+            and "" not in digests
+            and len(digests) == len(rows)
+            and item_text(messages[position]).strip()
+            and not tool_call_rewrite_key([messages[position]])
+        ):
+            rows = [max(rows, key=lambda row: row[2])]
+        collapsed.append((position, rows))
+    return collapsed
+
+
+def select_rebase_boundary(matched_items: list[tuple[int, list[tuple[str, int, int]]]]) -> tuple[str | None, str]:
+    """Pick the boundary parent for rule B of the context-rewrite pass.
+
+    ``matched_items`` holds, per model-authored request item that matched at
+    least one committed row, ``(position, [(call_id, context_len, order), ...])``
+    with one tuple per distinct matching row; ``order`` is the row's commit
+    order (ledger row order / index insertion order). Returns
+    ``(boundary_call_id, "")`` or ``(None, reason)``.
+
+    Items matching several rows are ambiguous and never chosen (the callers
+    first reduce a repeated text to its newest row, ``collapse_repeated_texts``).
+    Among the unambiguous items the one whose row was committed last is the
+    most recent model output the request carries; its row must have run on a
+    context longer than the item's position, otherwise this is a retry of that
+    call (same depth) rather than its output moved onto a shorter context. A
+    row the request carries at several positions is checked at the last one.
+
+    An ambiguous item whose candidate rows include one committed *after* the
+    chosen row fails closed (``rebase_ambiguous``): the newest output the
+    request carries may be the ambiguous one (a byte-identical summary retry
+    beside a retained tail), and falling through to the older tail call would
+    name the wrong boundary and strand the real summary row. Ambiguous items
+    whose rows are all older than the chosen row (an identical retry pair the
+    session moved past) do not block it.
+    """
+    if not matched_items:
+        return None, "no_match"
+    unambiguous = [(position, rows[0]) for position, rows in matched_items if len(rows) == 1]
+    if not unambiguous:
+        return None, REBASE_AMBIGUOUS_REASON
+    # Newest row first; one row carried at several positions (a repeated text) is checked at the last.
+    position, (call_id, context_len, order) = max(unambiguous, key=lambda item: (item[1][2], item[0]))
+    newest_ambiguous = max((row[2] for _, rows in matched_items if len(rows) > 1 for row in rows), default=order)
+    if newest_ambiguous > order:
+        return None, REBASE_AMBIGUOUS_REASON
+    if context_len <= position:
+        return None, REBASE_CONTEXT_NOT_LONGER_REASON
+    return call_id, ""
+
+
+def select_tool_call_rewrite_boundary(
+    messages: list[dict], candidates: Sequence[tuple[str, int, str, str, str, str]]
+) -> str | None:
+    """Pick the boundary parent for rule C of the context-rewrite pass, or ``None``.
+
+    ``candidates`` holds one ``(call_id, context_len, context_digest, context_digest_relaxed,
+    output_fingerprint, output_rewrite_key)`` per committed call. A call matches when the request's
+    leading ``context_len`` items verify against its recorded context (exactly, or up to tool-result
+    payloads as in rule A) and the items after them carry its output with the same text and tool-call
+    ids (``tool_call_rewrite_key``) but a different ``assistant_fingerprint``; anything model-authored
+    after that output changes the key, so it never matches. A call without the key (an output without a
+    tool call, or a row written before the column existed) never matches. Returns the call id when
+    exactly one call matches. Keys and digests are computed once per distinct ``context_len``.
+    """
+    tails: dict[int, tuple[str, str]] = {}
+    heads: dict[tuple[int, bool], str] = {}
+
+    def head_digest(context_len: int, relaxed: bool) -> str:
+        if (context_len, relaxed) not in heads:
+            head = messages[:context_len]
+            heads[context_len, relaxed] = (
+                conversation_digest_without_tool_results(head) if relaxed else conversation_digest(head)
+            )
+        return heads[context_len, relaxed]
+
+    matched: set[str] = set()
+    for call_id, context_len, context_digest, context_digest_relaxed, output_fingerprint, rewrite_key in candidates:
+        if not rewrite_key or not output_fingerprint or not context_digest or not 0 < context_len < len(messages):
+            continue
+        if context_len not in tails:
+            tail = messages[context_len:]
+            tails[context_len] = (tool_call_rewrite_key(tail), assistant_fingerprint(tail))
+        tail_key, tail_fingerprint = tails[context_len]
+        if tail_key != rewrite_key or tail_fingerprint == output_fingerprint:
+            continue
+        if head_digest(context_len, False) == context_digest or (
+            context_digest_relaxed and head_digest(context_len, True) == context_digest_relaxed
+        ):
+            matched.add(call_id)
+    return next(iter(matched)) if len(matched) == 1 else None
 
 
 def stamp_continuation(
@@ -339,6 +661,7 @@ def stamp_continuation(
             )
     entry.continuation_context_len = len(request_items)
     entry.continuation_context_digest = conversation_digest(request_items)
+    entry.continuation_context_digest_relaxed = conversation_digest_without_tool_results(request_items)
     entry.fingerprint_version = FINGERPRINT_VERSION
     return entry
 
@@ -354,23 +677,42 @@ class RolloutLineage:
     by_tool_call_turn: dict[str, list[str]] = field(default_factory=dict)
     # Cache the cumulative token count for memory bounds.
     total_tokens: int = 0
+    # Committed calls keyed by the fingerprint of their own response items.
+    # Only consulted by the opt-in context-rewrite pass.
+    by_output_fingerprint: dict[str, list[str]] = field(default_factory=dict)
 
-    def resolve_node(self, messages: list[dict]) -> tuple[ParentResolutionStatus, "LineageNode | None", str]:
+    def resolve_node(
+        self, messages: list[dict], *, rebase_on_output_match: bool = False
+    ) -> tuple[ParentResolutionStatus, "LineageNode | None", str]:
         """Return the parent decision without touching token arrays.
 
         Matching needs only fingerprints, digests, and lengths.
         The caller materializes tokens for the single winner.
+        With ``rebase_on_output_match`` a request that no committed call
+        continues may instead resolve ``REBASED`` (rules A, B and C of the
+        module docs); the returned node is then the boundary parent, not a
+        token parent, and the reason names rule C when it decided.
         """
         fingerprint = assistant_fingerprint(messages)
+        carrier = summary_carrier(messages) if rebase_on_output_match else None
+        if rebase_on_output_match and self.by_call_id:
+            # A missing/rewritten wrapper must never fall through to the generic
+            # output matcher and accidentally rebase onto just the retained tool.
+            last = next(reversed(self.by_call_id.values()))
+            if last.summary_key and not is_claude_summary_request({"messages": messages}):
+                if carrier is None:
+                    return ParentResolutionStatus.UNRESOLVED, None, "summary_missing"
+                return self._summary_boundary(messages, carrier)
         if not fingerprint:
+            if carrier is not None:
+                return self._summary_boundary(messages, carrier)
+            if rebase_on_output_match and (boundary := self._mini_swe_boundary(messages)) is not None:
+                return ParentResolutionStatus.REBASED, boundary, ""
             return ParentResolutionStatus.ROOT, None, ""
         # dict.fromkeys: a call id indexed twice (e.g. by racing refreshes) is one candidate.
         call_ids = list(dict.fromkeys(self.by_fingerprint.get(fingerprint) or []))
-        candidates = [
-            node
-            for call_id in call_ids
-            if (node := self.by_call_id.get(call_id)) is not None and self._continues(node, messages, fingerprint)
-        ]
+        same_turns = [node for call_id in call_ids if (node := self.by_call_id.get(call_id)) is not None]
+        candidates = [node for node in same_turns if self._continues(node, messages, fingerprint)]
         reason = ""
         if not candidates:
             # Only arguments may differ, and every model item after the recorded
@@ -382,9 +724,115 @@ class RolloutLineage:
             digests = {(node.digest, node.cum_len) for node in candidates}
             if len(digests) == 1 and candidates[0].digest:
                 candidates = [min(candidates, key=lambda node: node.call_id)]
+        if len(candidates) > 1:
+            # A reply of only reasoning has its parent's fingerprint. A harness that echoes reasoning but
+            # dropped that reply (mini-SWE after a turn with no tool call) sends none where it would start.
+            echoed = [node for node in candidates if not self._dropped_reasoning_only(node, messages)]
+            if (
+                len(echoed) == 1
+                and echoed[0].output_fingerprint
+                # The parent's reply opens with its own reasoning here, so this harness does not hide reasoning.
+                and messages[echoed[0].context_len].get("type") == "reasoning"
+            ):
+                candidates = echoed
         if len(candidates) != 1:
+            # The context-rewrite pass runs only when no committed call is continued, on either
+            # the strict or the tool-call-turn path: an ambiguous continuation is not a rewrite.
+            if not candidates and rebase_on_output_match:
+                if carrier is not None:
+                    return self._summary_boundary(messages, carrier)
+                # Rule A: same model-authored turns, only tool outputs rewritten.
+                rewritten = [node for node in same_turns if self._continues_relaxed(node, messages)]
+                if len(rewritten) == 1:
+                    return ParentResolutionStatus.REBASED, rewritten[0], ""
+                # Rule B: the newest committed output the request carries.
+                boundary, reason = self._rebase_node(messages)
+                if boundary is not None:
+                    return ParentResolutionStatus.REBASED, boundary, ""
+                # Rule C: a committed call's output whose tool call the harness repaired in place.
+                repaired = select_tool_call_rewrite_boundary(
+                    messages,
+                    [
+                        (
+                            node.call_id,
+                            node.context_len,
+                            node.context_digest,
+                            node.context_digest_relaxed,
+                            node.output_fingerprint,
+                            node.output_rewrite_key,
+                        )
+                        for node in self.by_call_id.values()
+                    ],
+                )
+                if repaired is not None:
+                    return ParentResolutionStatus.REBASED, self.by_call_id[repaired], TOOL_CALL_REWRITE_REASON
+                return ParentResolutionStatus.UNRESOLVED, None, reason
             return ParentResolutionStatus.UNRESOLVED, None, "no_match" if not candidates else "ambiguous"
         return ParentResolutionStatus.RESOLVED, candidates[0], reason
+
+    def _summary_boundary(
+        self, messages: list[dict], carrier: str
+    ) -> tuple[ParentResolutionStatus, LineageNode | None, str]:
+        """Link the exact summary fork, keeping the sibling tool calls for separate loss."""
+        unresolved = ParentResolutionStatus.UNRESOLVED
+        summaries = [node for node in self.by_call_id.values() if node.summary_key]
+        matches = [node for node in summaries if matches_summary_key(carrier, node.summary_key)]
+        if len(matches) != 1:
+            return unresolved, None, "summary_ambiguous" if matches else "summary_mismatch"
+        summary = matches[0]
+        if summary is not summaries[-1]:
+            return unresolved, None, "summary_stale"
+
+        # Each retained action must follow the previous one on the sibling branch.
+        order = {call_id: i for i, call_id in enumerate(self.by_call_id)}
+        tail = None
+        # The Anthropic converter splits a turn with text and parallel
+        # tool calls into several Responses items. Match the complete turn.
+        turns: list[list[dict]] = []
+        for item in messages:
+            if item.get("type") == "reasoning":
+                continue
+            if item.get("role") == "assistant" or item.get("type") in ("function_call", "custom_tool_call"):
+                if not turns:
+                    turns.append([])
+                turns[-1].append(item)
+            elif turns and turns[-1]:
+                turns.append([])
+        for turn in turns:
+            if not turn:
+                continue
+            key = assistant_fingerprint(turn)
+            ids = set(self.by_output_fingerprint.get(key, ()))
+            if all(item.get("type") == "function_call" for item in turn):
+                ids.update(node.call_id for node in self.by_call_id.values() if node.retained_tools_key == key)
+            parent = tail or summary.parent_call_id or summary.boundary_parent_call_id
+            if not parent:
+                return unresolved, None, "summary_unverified_tail"
+            eligible = [
+                c
+                for c in ids
+                if c in order and order[c] < order[summary.call_id] and self.by_call_id[c].parent_call_id == parent
+            ]
+            if len(eligible) != 1:
+                return unresolved, None, "summary_unverified_tail"
+            tail = eligible[0]
+        return ParentResolutionStatus.REBASED, replace(summary, retained_tail_call_id=tail), "summary_rebase"
+
+    def _mini_swe_boundary(self, messages: list[dict]) -> "LineageNode | None":
+        """Rule D: the committed call that wrote the summary this request continues from."""
+        summary, prefix_len = mini_swe_summary(messages)
+        if not summary:
+            return None
+        key = hashlib.sha256(summary.encode()).hexdigest()
+        matches = [
+            node
+            for node in self.by_call_id.values()
+            if node.mini_swe_summary_key == key and node.context_len > prefix_len
+        ]
+        if not matches:
+            logger.warning("A mini-SWE compaction summary matches no committed call; its segment starts unlinked.")
+            return None
+        return matches[-1]
 
     def _candidates_by_tool_call_turn(self, messages: list[dict]) -> list["LineageNode"]:
         """Find complete output turns with unchanged context and only rewritten arguments.
@@ -409,14 +857,42 @@ class RolloutLineage:
         if key:
             self.by_tool_call_turn.setdefault(key, []).append(call_id)
 
-    def resolve(self, messages: list[dict]) -> LineageResolution:
+    def _rebase_node(self, messages: list[dict]) -> tuple["LineageNode | None", str]:
+        """Rule B: find the committed call whose output this request was rebased onto.
+
+        Every model-authored item of the request is looked up by its own
+        fingerprint among committed outputs; ``collapse_repeated_texts`` keeps
+        the newest row of a repeated text, and ``select_rebase_boundary`` picks
+        the most recently committed unambiguous hit and checks that its call
+        ran on a longer context than the item's position (see module docs).
+        """
+        order = {call_id: index for index, call_id in enumerate(self.by_call_id)}
+        matched: list[tuple[int, list[tuple[str, int, int]]]] = []
+        for position, fingerprint in rebase_lookup_keys(messages):
+            call_ids = list(dict.fromkeys(self.by_output_fingerprint.get(fingerprint) or []))
+            rows = [
+                (node.call_id, node.context_len, order[node.call_id])
+                for call_id in call_ids
+                if (node := self.by_call_id.get(call_id)) is not None
+            ]
+            if rows:
+                matched.append((position, rows))
+        digests = {call_id: self.by_call_id[call_id].context_digest for _, rows in matched for call_id, _, _ in rows}
+        call_id, reason = select_rebase_boundary(collapse_repeated_texts(messages, matched, digests))
+        if call_id is None:
+            return None, reason
+        return self.by_call_id[call_id], ""
+
+    def resolve(self, messages: list[dict], *, rebase_on_output_match: bool = False) -> LineageResolution:
         """Return the immutable parent decision for this request.
 
         A request without model-authored history is a root.
         A request with unverified history is unresolved.
         Calls with identical cumulative tokens resolve to the smallest call ID.
         """
-        status, node, reason = self.resolve_node(messages)
+        status, node, reason = self.resolve_node(messages, rebase_on_output_match=rebase_on_output_match)
+        if status == ParentResolutionStatus.REBASED:
+            return node.rebased(reason)
         if status != ParentResolutionStatus.RESOLVED:
             return LineageResolution(status, reason=reason)
         if node.cum_tokens is None:
@@ -452,10 +928,34 @@ class RolloutLineage:
             return False
         return conversation_digest(messages[: node.context_len]) == context_digest
 
+    @staticmethod
+    def _dropped_reasoning_only(node: LineageNode, messages: list[dict]) -> bool:
+        """Return whether the node's output had no text or tool call and the request does not carry it."""
+        if node.output_fingerprint or len(messages) <= node.context_len:
+            return False
+        following = messages[node.context_len]
+        # Anything the model could have written there means the reply may have been echoed.
+        return following.get("role") == "user" and following.get("type") in (None, "message")
+
     def _index_fingerprints(self, node: LineageNode, fingerprint: str) -> None:
         for key in (fingerprint, node.alias_lookup_fingerprint):
             if key:
                 self.by_fingerprint.setdefault(key, []).append(node.call_id)
+
+    @staticmethod
+    def _continues_relaxed(node: LineageNode, messages: list[dict]) -> bool:
+        """Return whether this request extends the node's context up to its tool outputs.
+
+        Rule A of the context-rewrite pass: same roles, same user text, same
+        model-authored turns and tool calls over the leading ``context_len``
+        items, tool-result payloads free to differ. Never a token-reuse test.
+        Rows without the relaxed column (written before it existed) fail closed.
+        """
+        if not node.context_digest_relaxed:
+            return False
+        if len(messages) < node.context_len:
+            return False
+        return conversation_digest_without_tool_results(messages[: node.context_len]) == node.context_digest_relaxed
 
     def add_entry(self, entry: TokenEntry, *, store_tokens: bool = True, entry_offset: int = -1) -> None:
         """Index lookup metadata carried by one committed token entry.
@@ -471,6 +971,11 @@ class RolloutLineage:
         if getattr(entry, "prompt_is_delta", False) and store_tokens:
             # A memory-only index cannot reconstruct a delta chain.
             raise ValueError("delta records require a durable-log-backed lineage store")
+        try:
+            output_fingerprint = assistant_fingerprint(list(entry.output_items or []))
+            output_rewrite_key = tool_call_rewrite_key(list(entry.output_items or []))
+        except (TypeError, ValueError):
+            output_fingerprint = output_rewrite_key = ""
         node = LineageNode(
             call_id=entry.model_call_id,
             cum_tokens=cumulative_tokens(entry) if store_tokens else None,
@@ -483,6 +988,9 @@ class RolloutLineage:
             prompt_is_delta=entry.prompt_is_delta,
             alias_lookup_fingerprint=entry.alias_lookup_fingerprint,
             alias_lookup_context_digest=entry.alias_lookup_context_digest,
+            output_fingerprint=output_fingerprint,
+            context_digest_relaxed=getattr(entry, "continuation_context_digest_relaxed", "") or "",
+            output_rewrite_key=output_rewrite_key,
         )
         previous = self.by_call_id.get(entry.model_call_id)
         if previous is not None:
@@ -493,6 +1001,8 @@ class RolloutLineage:
         self.by_call_id[entry.model_call_id] = node
         self._index_fingerprints(node, lookup_fingerprint)
         self._index_tool_call_turn(entry.model_call_id, list(entry.output_items or []))
+        if output_fingerprint:
+            self.by_output_fingerprint.setdefault(output_fingerprint, []).append(entry.model_call_id)
 
     def record(
         self,
@@ -508,6 +1018,9 @@ class RolloutLineage:
         chain_hash: str = "",
         alias_lookup_fingerprint: str = "",
         alias_lookup_context_digest: str = "",
+        fingerprint_version: int | None = None,
+        parent_call_id: str | None = None,
+        boundary_parent_call_id: str | None = None,
     ) -> None:
         """Index a completed call by its continuation fingerprint.
 
@@ -517,21 +1030,37 @@ class RolloutLineage:
         so the fallback indexes the complete output turn.
         ``cum_len`` must be passed explicitly for token-free custody rows,
         where ``cum_tokens`` is empty; a child's ``prev_len`` reads it.
+        The response items ``messages[context_len:]`` are also indexed by their
+        own fingerprint (and keyed for rule C) for the context-rewrite pass,
+        unless ``fingerprint_version`` names a different algorithm than this
+        reader's (mirrors the ledger's ``fingerprint_version`` gate).
         """
+        resolved_context_len = context_len if context_len is not None else max(len(messages or []) - 1, 0)
+        output_fingerprint = output_rewrite_key = ""
+        if fingerprint_version is None or fingerprint_version == FINGERPRINT_VERSION:
+            output_fingerprint = assistant_fingerprint((messages or [])[resolved_context_len:])
+            output_rewrite_key = tool_call_rewrite_key((messages or [])[resolved_context_len:])
+        request_items = (messages or [])[:resolved_context_len]
         node = LineageNode(
             call_id=call_id,
             cum_tokens=list(cum_tokens),
             cum_len=cum_len if cum_len is not None else len(cum_tokens),
             digest=digest,
-            context_len=context_len if context_len is not None else max(len(messages or []) - 1, 0),
-            context_digest=conversation_digest(
-                (messages or [])[: context_len if context_len is not None else max(len(messages or []) - 1, 0)]
-            ),
+            parent_call_id=parent_call_id,
+            boundary_parent_call_id=boundary_parent_call_id,
+            summary_key=summary_key(request_items, messages[resolved_context_len:]),
+            mini_swe_summary_key=mini_swe_summary_key(request_items, messages[resolved_context_len:]),
+            retained_tools_key=retained_tools_key(messages[resolved_context_len:]),
+            context_len=resolved_context_len,
+            context_digest=conversation_digest(request_items),
             staging_key=staging_key,
             staging_chain=list(parent_staging_chain) if parent_staging_chain else [],
             chain_hash=chain_hash,
             alias_lookup_fingerprint=alias_lookup_fingerprint,
             alias_lookup_context_digest=alias_lookup_context_digest,
+            output_fingerprint=output_fingerprint,
+            context_digest_relaxed=conversation_digest_without_tool_results(request_items),
+            output_rewrite_key=output_rewrite_key,
         )
         previous = self.by_call_id.get(call_id)
         if previous is not None:
@@ -542,6 +1071,8 @@ class RolloutLineage:
         self.by_call_id[call_id] = node
         self._index_fingerprints(node, assistant_fingerprint(messages))
         self._index_tool_call_turn(call_id, list((messages or [])[node.context_len :]))
+        if output_fingerprint:
+            self.by_output_fingerprint.setdefault(output_fingerprint, []).append(call_id)
 
 
 MODEL_SERVER_CHANGED_REASON = "model_server_changed"
@@ -551,7 +1082,11 @@ FIRST_CALL_REASON = "first_call"
 
 
 def resolve_within_lineage_scope(
-    lineages: Mapping[LineageScopeKey, RolloutLineage], scope: LineageScopeKey, request_items: list[dict]
+    lineages: Mapping[LineageScopeKey, RolloutLineage],
+    scope: LineageScopeKey,
+    request_items: list[dict],
+    *,
+    rebase_on_output_match: bool = False,
 ) -> tuple[ParentResolutionStatus, LineageNode | None, str]:
     """Resolve a request's parent among its own lineage scope's calls only.
 
@@ -560,7 +1095,7 @@ def resolve_within_lineage_scope(
     tokens cannot continue.
     """
     lineage = lineages.get(scope) or RolloutLineage()
-    status, node, reason = lineage.resolve_node(request_items)
+    status, node, reason = lineage.resolve_node(request_items, rebase_on_output_match=rebase_on_output_match)
     if status == ParentResolutionStatus.UNRESOLVED and reason == "no_match":
         for other, other_lineage in lineages.items():
             if same_agent_other_server(scope, other) and (
@@ -652,11 +1187,20 @@ class InMemoryLineageStore:
         self._started: set[str] = set()
 
     async def resolve(
-        self, rollout_id: str, request_items: list[dict], *, identity: CallIdentity
+        self,
+        rollout_id: str,
+        request_items: list[dict],
+        *,
+        identity: CallIdentity,
+        rebase_on_output_match: bool = False,
     ) -> LineageResolution:
         scope = lineage_scope_key(identity)
         scopes = self.index.lineage_scopes(rollout_id)
-        status, node, reason = resolve_within_lineage_scope(scopes, scope, request_items)
+        status, node, reason = resolve_within_lineage_scope(
+            scopes, scope, request_items, rebase_on_output_match=rebase_on_output_match
+        )
+        if status == ParentResolutionStatus.REBASED:
+            return node.rebased(reason)
         if status == ParentResolutionStatus.RESOLVED:
             return self.index.for_rollout(rollout_id, scope).resolve(request_items)
         return LineageResolution(status, reason=reason)
@@ -730,6 +1274,9 @@ class InMemoryLineageStore:
                 chain_hash=record.chain_hash,
                 alias_lookup_fingerprint=commit.alias_lookup_fingerprint or "",
                 alias_lookup_context_digest=commit.alias_lookup_context_digest or "",
+                parent_call_id=record.parent_call_id,
+                boundary_parent_call_id=record.boundary_parent_call_id,
+                fingerprint_version=record.fingerprint_version,
             )
         rows.append(row)
 
@@ -985,20 +1532,33 @@ class IncrementalLineageStore:
         return materialized
 
     async def resolve(
-        self, rollout_id: str, request_items: list[dict], *, identity: CallIdentity
+        self,
+        rollout_id: str,
+        request_items: list[dict],
+        *,
+        identity: CallIdentity,
+        rebase_on_output_match: bool = False,
     ) -> LineageResolution:
-        return await asyncio.to_thread(self._resolve, rollout_id, request_items, lineage_scope_key(identity))
+        return await asyncio.to_thread(
+            self._resolve, rollout_id, request_items, lineage_scope_key(identity), rebase_on_output_match
+        )
 
-    def _resolve(self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey) -> LineageResolution:
-        return self._resolve_entries(rollout_id, request_items, scope)[0]
+    def _resolve(
+        self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey, rebase_on_output_match: bool = False
+    ) -> LineageResolution:
+        return self._resolve_entries(rollout_id, request_items, scope, rebase_on_output_match)[0]
 
     def _resolve_entries(
-        self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey
+        self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey, rebase_on_output_match: bool = False
     ) -> tuple[LineageResolution, bool]:
         """Resolve among the lineage scope's committed entries; also return whether the lineage scope has any."""
         with self._rollout_lock(rollout_id), self._read_locked(rollout_id):
             refs, lineages = self._refresh(rollout_id)
-            status, node, reason = resolve_within_lineage_scope(lineages, scope, request_items)
+            status, node, reason = resolve_within_lineage_scope(
+                lineages, scope, request_items, rebase_on_output_match=rebase_on_output_match
+            )
+            if status == ParentResolutionStatus.REBASED:
+                return node.rebased(reason), True
             if status != ParentResolutionStatus.RESOLVED:
                 return LineageResolution(status, reason=reason), scope in lineages
             lineage = lineages[scope]
@@ -1203,12 +1763,16 @@ class FileLineageStore(IncrementalLineageStore):
         records.append(record)
         self._ledger_cache[rollout_id] = (inode, offset, records)
 
-    def _resolve(self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey) -> LineageResolution:
+    def _resolve(
+        self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey, rebase_on_output_match: bool = False
+    ) -> LineageResolution:
         no_match = (ParentResolutionStatus.UNRESOLVED, "no_match")
         resolution, scope_has_entries = self._resolve_entries(rollout_id, request_items, scope)
-        if (resolution.status, resolution.reason) != no_match:
+        if (resolution.status, resolution.reason) != no_match and not (
+            rebase_on_output_match and resolution.status == ParentResolutionStatus.ROOT
+        ):
             return resolution
-        resolution, scope_has_rows = self._resolve_row(rollout_id, request_items, scope)
+        resolution, scope_has_rows = self._resolve_row(rollout_id, request_items, scope, rebase_on_output_match)
         if (resolution.status, resolution.reason) != no_match or scope_has_entries or scope_has_rows:
             return resolution
         # A dispatched call leaves an intent in the token store, so a lineage scope with one has called before,
@@ -1220,7 +1784,7 @@ class FileLineageStore(IncrementalLineageStore):
         return LineageResolution(ParentResolutionStatus.ROOT, reason=FIRST_CALL_REASON)
 
     def _resolve_row(
-        self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey
+        self, rollout_id: str, request_items: list[dict], scope: LineageScopeKey, rebase_on_output_match: bool = False
     ) -> tuple[LineageResolution, bool]:
         """Apply the shared matcher to versioned, token-free custody metadata.
 
@@ -1230,6 +1794,10 @@ class FileLineageStore(IncrementalLineageStore):
         Older ledgers lack ``tool_call_turn_fingerprint`` and remain strict-only:
         custody rows have no output items from which to reconstruct a safe key.
         ``_read`` refreshes appended rows, including their new optional column.
+
+        With ``rebase_on_output_match`` the context-rewrite pass (rules A, B and C of the module
+        docs) runs over the same rows, in commit order, which is rule B's recency order. Rows that
+        predate ``context_digest_relaxed`` / ``output_rewrite_key`` never match rules A / C.
         """
         with self._locked(rollout_id):
             rows = self._read(rollout_id)
@@ -1253,15 +1821,29 @@ class FileLineageStore(IncrementalLineageStore):
                 cum_len=int(record.get("cum_len") or len(record.get("cumulative_token_ids") or ())),
                 digest=str(record["digest"]),
                 context_len=int(record["context_len"]),
+                parent_call_id=record.get("parent_call_id"),
+                boundary_parent_call_id=record.get("boundary_parent_call_id"),
+                summary_key=record.get("summary_key", ""),
+                mini_swe_summary_key=record.get("mini_swe_summary_key", ""),
+                retained_tools_key=record.get("retained_tools_key", ""),
                 context_digest=str(record["context_digest"]),
                 alias_lookup_fingerprint=str(record.get("alias_lookup_fingerprint") or ""),
                 alias_lookup_context_digest=str(record.get("alias_lookup_context_digest") or ""),
+                output_fingerprint=str(record.get("output_fingerprint") or ""),
+                context_digest_relaxed=str(record.get("context_digest_relaxed") or ""),
+                output_rewrite_key=str(record.get("output_rewrite_key") or ""),
             )
             lineage.by_call_id[call_id] = node
             lineage._index_fingerprints(node, record["fingerprint"])
             if key := record.get("tool_call_turn_fingerprint"):
                 lineage.by_tool_call_turn.setdefault(key, []).append(call_id)
-        status, node, reason = resolve_within_lineage_scope(lineages, scope, request_items)
+            if output_fingerprint := record.get("output_fingerprint"):
+                lineage.by_output_fingerprint.setdefault(output_fingerprint, []).append(call_id)
+        status, node, reason = resolve_within_lineage_scope(
+            lineages, scope, request_items, rebase_on_output_match=rebase_on_output_match
+        )
+        if status == ParentResolutionStatus.REBASED:
+            return node.rebased(reason), True
         if status != ParentResolutionStatus.RESOLVED:
             return LineageResolution(status, reason=reason), scope_has_rows
         record = records[node.call_id]
@@ -1333,9 +1915,18 @@ class FileLineageStore(IncrementalLineageStore):
             "tool_call_turn_fingerprint": tool_call_turn_fingerprint(list(commit.response_items)),
             "context_len": len(request_items),
             "context_digest": conversation_digest(request_items),
+            # Lineage-only columns for rules A and C of the context-rewrite pass; not custody columns.
+            "context_digest_relaxed": conversation_digest_without_tool_results(request_items),
+            "output_rewrite_key": tool_call_rewrite_key(list(commit.response_items)),
             "digest": commit.record.cumulative_hash,
             **_custody_columns(commit.record, commit.staging_chain),
         }
+        if tools := retained_tools_key(list(commit.response_items)):
+            record["retained_tools_key"] = tools
+        if key := summary_key(request_items, commit.response_items):
+            record["summary_key"] = key
+        if key := mini_swe_summary_key(request_items, commit.response_items):
+            record["mini_swe_summary_key"] = key
         if commit.alias_lookup_fingerprint:
             record["alias_lookup_fingerprint"] = commit.alias_lookup_fingerprint
             record["alias_lookup_context_digest"] = commit.alias_lookup_context_digest
@@ -1353,11 +1944,11 @@ class FileLineageStore(IncrementalLineageStore):
                 # A replay of a pre-column row remains a no-op. Without the original
                 # output in that row, a reader cannot safely backfill its fallback key.
                 existing = matches[0]
-                comparable = (
-                    record
-                    if "tool_call_turn_fingerprint" in existing
-                    else {key: value for key, value in record.items() if key != "tool_call_turn_fingerprint"}
-                )
+                comparable = {
+                    key: value
+                    for key, value in record.items()
+                    if key in existing or key not in _LATER_LINEAGE_ONLY_COLUMNS
+                }
                 if existing != comparable:
                     raise ValueError(f"conflicting lineage record for model call {model_call_id}")
                 return

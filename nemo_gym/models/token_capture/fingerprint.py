@@ -24,6 +24,13 @@ Lineage state stays confined to the capture locus and the finalizer.
 It identifies the call that produced the last model-authored turn.
 ``conversation_digest`` hashes every conversation turn, including tool results.
 A parent resolver uses it to verify context before reusing tokens.
+``conversation_digest_without_tool_results`` is the same layout minus tool-result
+payloads; the context-rewrite pass uses it to recognize a request whose only
+change is a harness rewrite of tool outputs (OpenCode truncates them to 2 000
+chars for the summary request and clears them under ``compaction.prune``).
+``tool_call_rewrite_key`` is ``assistant_fingerprint`` with each tool call
+reduced to its id; the same pass uses it to recognize a model turn whose tool
+call the harness repaired in place (OpenCode's ``invalid`` tool).
 Harness instruction items (``system`` / ``developer``) count by position only:
 harnesses regenerate them per request with volatile fields (OpenCode's system
 prompt carries today's date), and hashing their content poisoned every rollout
@@ -52,6 +59,8 @@ FINGERPRINT_VERSION = 4
 _FINGERPRINT_DOMAIN = b"nemo-gym-lineage"
 _CONTEXT_DOMAIN = b"nemo-gym-lineage-context"
 _TOOL_CALL_TURN_DOMAIN = b"nemo-gym-tool-call-turn"
+_RELAXED_CONTEXT_DOMAIN = b"nemo-gym-lineage-context-no-tool-results"
+_TOOL_CALL_REWRITE_DOMAIN = b"nemo-gym-lineage-tool-call-rewrite"
 _INSTRUCTION_ROLES = frozenset({"system", "developer"})
 # The tool OpenCode substitutes, in the history it sends back, for a call to a tool it does not offer.
 _UNAVAILABLE_TOOL_PLACEHOLDER = "invalid"
@@ -87,6 +96,76 @@ def assistant_fingerprint(messages: list[dict]) -> str:
     return _digest(_FINGERPRINT_DOMAIN, fields)
 
 
+def retained_tools_key(items: list[dict]) -> str:
+    """Fingerprint the exact tool-only projection of a Claude Code turn.
+
+    Responses can carry a list of calls while the served Messages API
+    response nests tool_use blocks inside a single assistant message.
+    Preserve every ID, name and canonical argument in order. This is only
+    used for the retained sibling of a verified summary, never token reuse.
+    """
+    fields = bytearray()
+    for item in items:
+        if not _is_assistant_authored(item):
+            continue
+        for call_id, name, arguments in _tools_of(item):
+            if not call_id or not name:
+                return ""
+            _add_field(fields, b"\x02", call_id)
+            _add_field(fields, b"\x03", name)
+            _add_field(fields, b"\x04", arguments)
+    return _digest(_FINGERPRINT_DOMAIN, fields) if fields else ""
+
+
+def tool_call_rewrite_key(messages: list[dict]) -> str:
+    """Fingerprint model-authored turns like ``assistant_fingerprint``, each tool call reduced to its id.
+
+    A harness that repairs a tool call in place keeps the call's id and the turn's text and changes only the
+    call's name or arguments: OpenCode turns a call to a tool it does not have into a call to its ``invalid``
+    tool (the original name and the error become the arguments) and stores and re-sends the turn that way.
+    Such a turn keeps this key while its ``assistant_fingerprint`` changes. This is NOT a lineage key and never
+    admits token reuse; the context-rewrite pass uses it to recognize the repaired turn (rule C in
+    ``lineage``). Same layout as ``assistant_fingerprint`` (no item boundaries, so a Chat turn and its
+    Responses message and ``function_call`` items key alike). Empty when the items hold no model-authored
+    tool call.
+    """
+    fields = bytearray()
+    calls = 0
+    for message in messages or []:
+        if not isinstance(message, dict):
+            raise ValueError(f"request item is not an object: {type(message).__name__}")
+        if not _is_assistant_authored(message):
+            continue
+        for content_type, payload in _content_of(message.get("content")):
+            _add_field(fields, b"\x00", content_type)
+            _add_field(fields, b"\x01", payload)
+        for call_id, _name, _arguments in _tools_of(message):
+            calls += 1
+            _add_field(fields, b"\x02", call_id)
+    if calls == 0:
+        return ""
+    return _digest(_TOOL_CALL_REWRITE_DOMAIN, fields)
+
+
+def item_text(item: dict[str, Any]) -> str:
+    """Return the text of a chat or Responses message item: its string content, or its text blocks joined.
+
+    Diagnostics and the repeated-text rule of the context-rewrite pass read it; it is never hashed.
+    """
+    content = item.get("content") if isinstance(item, dict) else None
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    texts = []
+    for block in content:
+        if isinstance(block, str):
+            texts.append(block)
+        elif isinstance(block, dict) and isinstance(block.get("text"), str):
+            texts.append(block["text"])
+    return "\n".join(texts)
+
+
 def conversation_digest(messages: list[dict]) -> str:
     """Hash every turn of a conversation, model-authored or not.
 
@@ -100,6 +179,26 @@ def conversation_digest(messages: list[dict]) -> str:
     conversation. Reusing the parent's tokens then serves the instruction text
     the model actually saw, which is what training needs.
     """
+    return _digest_conversation(messages, _CONTEXT_DOMAIN, include_tool_results=True)
+
+
+def conversation_digest_without_tool_results(messages: list[dict]) -> str:
+    """Hash a conversation like ``conversation_digest`` but without tool-result payloads.
+
+    Same layout and rules (roles by position, instruction content skipped, tool
+    calls by id/name/arguments) under a distinct domain tag, so the two digests
+    can never be confused. Tool results keep their call ids: a removed,
+    reordered, or re-attributed result still changes the hash; only the result
+    text itself is free to differ. This is NOT a lineage key and never admits
+    token reuse. The context-rewrite pass uses it to recognize a request that
+    repeats a committed call's model-authored turns verbatim while the harness
+    rewrote the tool outputs around them (OpenCode's summary request truncates
+    every tool output to 2 000 chars; ``compaction.prune`` clears old ones).
+    """
+    return _digest_conversation(messages, _RELAXED_CONTEXT_DOMAIN, include_tool_results=False)
+
+
+def _digest_conversation(messages: list[dict], domain: bytes, *, include_tool_results: bool) -> str:
     fields = bytearray()
     for message in messages or []:
         if not isinstance(message, dict):
@@ -108,9 +207,14 @@ def conversation_digest(messages: list[dict]) -> str:
         _add_field(fields, b"\x00", role)
         if _is_instruction_item(message):
             continue
-        for content_type, payload in _content_of(message.get("content")):
-            _add_field(fields, b"\x01", content_type)
-            _add_field(fields, b"\x02", payload)
+        if include_tool_results or not _is_tool_result_item(message):
+            # A Chat ``tool`` message / Responses ``function_call_output`` item
+            # carries its result as content; the relaxed digest skips it along
+            # with the dedicated tool-result fields below. Anthropic
+            # ``tool_result`` blocks are already excluded by ``_content_of``.
+            for content_type, payload in _content_of(message.get("content")):
+                _add_field(fields, b"\x01", content_type)
+                _add_field(fields, b"\x02", payload)
         for call_id, name, arguments in _tools_of(message):
             _add_field(fields, b"\x03", call_id)
             _add_field(fields, b"\x04", name)
@@ -119,8 +223,9 @@ def conversation_digest(messages: list[dict]) -> str:
         # Summarizing, redacting, or truncating a result changes the request context.
         for call_id, output in _tool_results_of(message):
             _add_field(fields, b"\x06", call_id)
-            _add_field(fields, b"\x07", output)
-    return _digest(_CONTEXT_DOMAIN, fields)
+            if include_tool_results:
+                _add_field(fields, b"\x07", output)
+    return _digest(domain, fields)
 
 
 def canonicalize_tool_arguments(value: Any) -> str:
@@ -145,6 +250,11 @@ def canonicalize_tool_arguments(value: Any) -> str:
 def _is_instruction_item(message: dict) -> bool:
     """Return whether the harness, not the conversation, authored this item."""
     return message.get("role") in _INSTRUCTION_ROLES
+
+
+def _is_tool_result_item(message: dict) -> bool:
+    """Return whether this item is a tool result whose content IS the result payload."""
+    return message.get("role") == "tool" or message.get("type") in ("function_call_output", "custom_tool_call_output")
 
 
 def _is_assistant_authored(message: dict) -> bool:
